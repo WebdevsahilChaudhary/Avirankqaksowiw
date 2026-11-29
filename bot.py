@@ -713,17 +713,121 @@ def render_welcome_message(first_name: str) -> str:
     )
 
 
+_claim_last: dict[int, float] = {}
+
+
+def _claim_throttle(user_id: int) -> bool:
+    now = time.time()
+    last = _claim_last.get(user_id, 0.0)
+    if now - last < 10:  # max ~6 claims/min/user
+        return False
+    _claim_last[user_id] = now
+    return True
+
+
 # ── USER FLOW HANDLERS ──
 async def handle_claim_token(update: Update, token: str) -> None:
     """Web-paid buyer tapped t.me/<bot>?start=vip_<token>: bind their Telegram
     ID to the web payment, then issue group access (reuses the accept path)."""
     user = update.effective_user
     msg = update.effective_message
-    claimed = await web.fetch_claim(token)
+
+    # Web stores the FULL prefixed claim token (vip_<base64url>) and matches
+    # it verbatim — never strip, or every legit claim 404s (SEC-F2).
+    raw = token
+
+    # 1) Lookup — if the link is unknown/expired, say so (never a lie).
+    claimed = await web.fetch_claim(raw)
     if not claimed.get("ok"):
         await msg.reply_text(
+            "⚠️ <b>Yeh VIP claim link valid nahi hai ya expire ho chuka hai.</b>\n"
+            "Web se naya link le ke dobara try karein, ya @Monsterlevi se help lein.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    # 2) Bind the payment to THIS Telegram account (ownership proof).
+    redeemed = await web.redeem_claim(raw, user.id, user.username)
+    if not redeemed.get("ok"):
+        err = redeemed.get("error", "")
+        if err == "already_claimed_by_another_user":
+            await msg.reply_text(
+                "🚫 Yeh VIP entry already kisi aur Telegram account se linked hai. "
+                "@Monsterlevi se contact karein.",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await msg.reply_text(
+                "⚠️ Aapka payment verify toh ho gaya, lekin access link thodi der ke liye "
+                "unavailable hai. /start dabake dobara try karein ya @Monsterlevi se help lein.",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    amount_paid = int((redeemed.get("payment") or {}).get("amount_paid") or 0)
+
+    # 3) Resolve the VIP paper: web_vip_paper_id setting preferred, else first active.
+    vp_id = get_setting("web_vip_paper_id", "")
+    paper_id = int(vp_id) if vp_id.isdigit() else None
+    conn = eng.get_db()
+    paper = None
+    if paper_id:
+        paper = conn.execute("SELECT * FROM papers WHERE id = ? AND active = 1", (paper_id,)).fetchone()
+    if not paper:
+        paper = conn.execute("SELECT * FROM papers WHERE active = 1 ORDER BY id ASC LIMIT 1").fetchone()
+    if not paper:
+        await msg.reply_text(
+            "⚠️ Koi VIP batch configured nahi hai. @Monsterlevi se baat karein.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    # 4) Reuse an existing accepted order, else create one (gate/join approver depends on it).
+    row = conn.execute(
+        "SELECT * FROM orders WHERE user_id = ? AND paper_id = ? AND status = 'accepted' LIMIT 1",
+        (user.id, paper["id"]),
+    ).fetchone()
+    if not row:
+        cur = conn.execute(
+            """INSERT INTO orders (user_id, paper_id, amount, screenshot_file_id, photo_unique_id,
+               img_hash, utr, qr_label, status, verify_state, global_sync, coupon_code)
+               VALUES (?, ?, ?, '', '', '', ?, 'Web Claim', 'accepted', 'web_claim', 'synced', '')""",
+            (user.id, paper["id"], amount_paid or paper["price"], raw),
+        )
+        eng.mark_db_dirty()
+        row = conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
+    else:
+        conn.execute(
+            "UPDATE orders SET global_sync = 'synced', verify_state = 'web_claim' WHERE id = ?",
+            (row["id"],),
+        )
+    conn.commit()
+
+    # 5) Deliver the Request-to-Join invite link (same as the owner accept path).
+    bot_obj = await update.get_bot()
+    already_joined = await is_user_in_chat(bot_obj, paper["channel_id"], user.id, use_cache=False)
+    invite = ""
+    if not already_joined:
+        try:
+            inv = await bot_obj.create_chat_invite_link(
+                chat_id=paper["channel_id"],
+                creates_join_request=True,
+                expire_date=datetime.now(timezone.utc) + timedelta(days=7),
+                name=f"Web VIP Claim - {user.id}",
+            )
+            invite = inv.invite_link
+        except Exception as e:  # noqa: BLE001
+            logger.warning("claim invite link failed: %s", type(e).__name__)
+
+    if invite:
+        conn.execute(
+            "UPDATE orders SET invite_link = ? WHERE id = ?",
+            (invite, row["id"]),
+        )
+        conn.commit()
+        await msg.reply_text(
             "🎉 <b>Aapka payment verify ho gaya & VIP access ready hai!</b>\n\n"
-            "Neelche <b>Request to Join</b> button dabayein — main aapko turant approve kar dunga.\n\n"
+            "Neeche <b>Request to Join</b> button dabayein — main aapko turant approve kar dunga.\n\n"
             f"<i>Paper: {paper['name']} · Amount: ₹{amount_paid}</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[
@@ -731,7 +835,11 @@ async def handle_claim_token(update: Update, token: str) -> None:
             ]]),
         )
     else:
-        await msg.reply_text("✅ Payment verify ho gaya! Aap already group member hain ya link generate nahi ho paya — @Monsterlevi se contact karein.", parse_mode=ParseMode.HTML)
+        await msg.reply_text(
+            "✅ Payment verify ho gaya! Aap already group member hain ya link generate nahi ho paya — "
+            "@Monsterlevi se contact karein.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -741,6 +849,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Web claim deep-link: t.me/<bot>?start=vip_<token> → redeem entry.
     args = context.args
     if args and args[0].startswith("vip_"):
+        # Light per-user throttle so spam can't crowd the web claim bucket (SEC-F5).
+        if not _claim_throttle(update.effective_user.id):
+            await update.effective_message.reply_text(
+                "⏳ Kripya thodi der wait karke dobara try karein."
+            )
+            return
         await handle_claim_token(update, args[0])
         return
 
@@ -1290,6 +1404,7 @@ async def create_and_dispatch_order(
     auto_ok = False
     auto_reason = ""
     auto_state = ""
+    auto_invite_url = ""
     if get_setting("auto_verify", "1") in ("1", "true", "yes") and web.is_configured():
         if re.fullmatch(r"\d{12}", final_utr):
             created_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -1299,6 +1414,9 @@ async def create_and_dispatch_order(
                 if granted:
                     auto_ok = True
                     auto_state = "auto_ok"
+                    # claim_and_grant returns the invite link as `reason` — keep
+                    # it so the confirmation message includes Request-to-Join.
+                    auto_invite_url = reason or ""
                 else:
                     auto_state = "auto_rejected"
                     auto_reason = reason
@@ -1311,11 +1429,17 @@ async def create_and_dispatch_order(
         auto_state = "manual"  # auto-verify disabled or not configured
 
     if auto_ok:
+        auto_kb = None
+        if auto_invite_url:
+            auto_kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🚀 Request to Join VIP", url=auto_invite_url),
+            ]])
         await msg.reply_text(
             "🎉 <b>Payment Auto-Verified! VIP Access Ready!</b>\n\n"
-            "Aapka payment BharatPe se confirm ho chuka hai. Neelche button se"
+            "Aapka payment BharatPe se confirm ho chuka hai. Neeche button se"
             " <b>Request to Join</b> dabayein — turant approve ho jayega.",
             parse_mode=ParseMode.HTML,
+            reply_markup=auto_kb,
         )
         log_cid = get_log_channel_id() or OWNER_ID
         await send_log_message(
@@ -1401,32 +1525,58 @@ async def claim_and_grant(context, order, order_id: int, verify_state: str = "ma
     if u_row and u_row["username"]:
         uname = u_row["username"]
 
+    # 0) Idempotency: if this order is already accepted (double-tap race),
+    #    return its invite link without re-claiming anything.
+    if order_row["status"] == "accepted":
+        return True, str(order_row["invite_link"] or "")
+
     # 1) Global claim — the ONLY fraud decision (used_utrs PK).
     coupon_code = str(order_row["coupon_code"] or "").strip() or None
+    claim_id = str(order_row["claim_id"] or "").strip() if "claim_id" in order_row.keys() else ""
+    granted_claim = None
     if re.fullmatch(r"\d{12}", utr_val):
-        ok, err, _ = await web.claim_global_utr(
-            utr_val, amount, user_id, uname, f"BOT-{order_id}", coupon_code
-        )
-        if not ok:
-            if err == "duplicate_utr":
-                conn.execute(
-                    "UPDATE orders SET verify_state = 'reused' WHERE id = ?", (order_id,)
-                )
-                conn.commit()
-                return False, "reused"
-            use_offline = (get_setting("allow_offline_accept", "0") or "").lower() in ("1", "true", "yes")
-            if not use_offline:
-                conn.execute(
-                    "UPDATE orders SET verify_state = 'claim_pending' WHERE id = ?", (order_id,)
-                )
-                conn.commit()
-                return False, "claim_failed"
-            # allowed offline: grant locally, mark for background sync
-            conn.execute(
-                "UPDATE orders SET global_sync = 'pending' WHERE id = ?", (order_id,)
+        # If we already hold the claim from a previous attempt (invite failed
+        # AFTER the claim succeeded), reuse it — do NOT re-claim (409).
+        if claim_id:
+            granted_claim = claim_id
+        else:
+            ok, err, claim_tok = await web.claim_global_utr(
+                utr_val, amount, user_id, uname, f"BOT-{order_id}", coupon_code
             )
+            if ok and claim_tok:
+                granted_claim = claim_tok
+                # Persist the claim so a retry after an invite error never
+                # double-claims / locks the user out (C2 fix).
+                try:
+                    conn.execute(
+                        "UPDATE orders SET claim_id = ? WHERE id = ?",
+                        (claim_tok, order_id),
+                    )
+                    conn.commit()
+                except Exception:  # noqa: BLE001
+                    conn.rollback()
+            elif not ok:
+                if err == "duplicate_utr":
+                    conn.execute(
+                        "UPDATE orders SET verify_state = 'reused' WHERE id = ?", (order_id,)
+                    )
+                    conn.commit()
+                    return False, "reused"
+                use_offline = (get_setting("allow_offline_accept", "0") or "").lower() in ("1", "true", "yes")
+                if not use_offline:
+                    conn.execute(
+                        "UPDATE orders SET verify_state = 'claim_pending' WHERE id = ?", (order_id,)
+                    )
+                    conn.commit()
+                    return False, "claim_failed"
+                # allowed offline: grant locally, mark for background sync
+                conn.execute(
+                    "UPDATE orders SET global_sync = 'pending' WHERE id = ?", (order_id,)
+                )
 
-    # 2) Grant access (invite link + accepted status) — mirrors owner accept.
+    # 1b) ORDER of operations: invite link BEFORE final accept so a link
+    # failure leaves the order pending with NO irreversible state. The claim
+    # (if any) is persisted via claim_id above, so retry is idempotent.
     already_joined = await is_user_in_chat(context.bot, paper["channel_id"], user_id, use_cache=False)
     invite_url = ""
     if not already_joined:
@@ -1441,6 +1591,8 @@ async def claim_and_grant(context, order, order_id: int, verify_state: str = "ma
         except TelegramError:
             return False, "invite_error"
 
+    # 2) Accept only now — status flip is the single seam that grants access.
+    # (Double-tap safety: re-check status; the join approver reads accepted.)
     conn.execute(
         "UPDATE orders SET status = 'accepted', invite_link = ?, verify_state = ? WHERE id = ?",
         (invite_url, verify_state, order_id),

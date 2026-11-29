@@ -41,6 +41,22 @@ _RELAY_CACHE_TTL = 45.0
 _relay_hits: list[float] = []
 _relay_cache: dict[str, tuple[float, dict]] = {}
 
+# One shared httpx client (connection reuse) + a lock so concurrent bot
+# updates await a single in-flight relay fetch instead of stampeding it.
+_client: httpx.AsyncClient | None = None
+_client_lock = asyncio.Lock()
+_inflight_tx: asyncio.Future | None = None
+
+
+async def _get_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(
+            timeout=httpx.Timeout(25.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _client
+
 
 def is_configured() -> bool:
     """True when the relay + web API are wired (auto-verify active)."""
@@ -71,21 +87,37 @@ async def _relay_transactions(force: bool = False) -> dict:
         return {"ok": False, "transactions": [], "tokenExpired": False,
                 "error": "relay_budget"}
 
+    global _inflight_tx
     try:
-        timeout = httpx.Timeout(25.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                RELAY_URL,
-                headers={"Authorization": f"Bearer {RELAY_SECRET}"},
-                json={},
-            )
-            data = resp.json()
-        _relay_cache["tx"] = (time.monotonic(), data)
+        # Dedupe concurrent misses: whoever is already fetching is awaited.
+        if _inflight_tx is not None and not _inflight_tx.done():
+            return await asyncio.shield(_inflight_tx)
+        _inflight_tx = asyncio.ensure_future(_relay_post())
+        try:
+            data = await _inflight_tx
+        finally:
+            _inflight_tx = None
+        if data.get("ok"):
+            _relay_cache["tx"] = (time.monotonic(), data)
         return data
     except Exception as e:  # noqa: BLE001 — capture any network failure
         logger.warning("relay call failed: %s", type(e).__name__)
         return {"ok": False, "transactions": [], "tokenExpired": False,
                 "error": "relay_unreachable"}
+
+
+async def _relay_post() -> dict:
+    client = await _get_client()
+    resp = await client.post(
+        RELAY_URL,
+        headers={"Authorization": f"Bearer {RELAY_SECRET}"},
+        json={},
+    )
+    try:
+        return resp.json()
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "transactions": [], "tokenExpired": False,
+                "error": "bad_relay_response"}
 
 
 def _extract_utr(tx: dict) -> str:
@@ -108,12 +140,18 @@ def _tx_ms(value) -> int | None:
     return n * 1000 if n < 1e12 else n  # seconds vs ms
 
 
+# A real buyer pays at T, then takes + sends the screenshot at T+30s..T+5min.
+# Requiring ts >= created-15s would reject nearly every legit payment. Use a
+# generous 10-minute lower bound (anti-replay against OLD screenshots) plus a
+# 60s future-skew cap. The relay emits epoch ms.
+RELAY_WINDOW_MS = 600_000  # 10 minutes
+
+
 def _is_within_window(tx: dict, created_ms: int) -> bool:
     ts = _tx_ms(tx.get("paymentTimestamp") or tx.get("createdAt"))
     if ts is None:
         return False  # fail closed
-    # tx happened at-or-after order creation − 15s; allow small clock skew.
-    return ts >= (created_ms - 15_000) and ts <= (int(time.time() * 1000) + 60_000)
+    return ts >= (created_ms - RELAY_WINDOW_MS) and ts <= (int(time.time() * 1000) + 60_000)
 
 
 def _find_transaction(transactions: list, utr: str, expected_amount: int) -> dict | None:
@@ -179,21 +217,20 @@ async def claim_global_utr(utr: str, amount_paid: int, telegram_user_id: int,
     if not WEB_BASE or not WEB_KEY:
         return False, "web_not_configured", ""
     try:
-        timeout = httpx.Timeout(20.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                f"{WEB_BASE}/api/bot/payments/claim",
-                headers=await _web_headers(),
-                json={
-                    "utr": utr,
-                    "amount_paid": amount_paid,
-                    "telegram_user_id": telegram_user_id,
-                    "telegram_username": telegram_username,
-                    "order_ref": order_ref,
-                    "coupon_code": coupon_code,
-                },
-            )
-            data = resp.json()
+        client = await _get_client()
+        resp = await client.post(
+            f"{WEB_BASE}/api/bot/payments/claim",
+            headers=await _web_headers(),
+            json={
+                "utr": utr,
+                "amount_paid": amount_paid,
+                "telegram_user_id": telegram_user_id,
+                "telegram_username": telegram_username,
+                "order_ref": order_ref,
+                "coupon_code": coupon_code,
+            },
+        )
+        data = resp.json()
         if resp.status_code == 409:
             return False, "duplicate_utr", ""
         if resp.status_code == 200 and data.get("ok"):
@@ -206,18 +243,26 @@ async def claim_global_utr(utr: str, amount_paid: int, telegram_user_id: int,
         return False, "claim_error", ""
 
 
+import re as _re
+
+_CLAIM_RE = _re.compile(r"^[A-Za-z0-9_\-]{1,160}$")
+
+
 async def fetch_claim(claim_token: str) -> dict:
     """Resolve a web claim_token for /start vip_<token> redemption."""
     if not WEB_BASE or not WEB_KEY:
         return {"ok": False, "error": "web_not_configured"}
+    # Charset guard: attacker-influenced input cannot shift the request onto
+    # other same-origin /api/bot/* paths (SEC-F3).
+    if not _CLAIM_RE.match(claim_token or ""):
+        return {"ok": False, "error": "invalid_token"}
     try:
-        timeout = httpx.Timeout(20.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                f"{WEB_BASE}/api/bot/claims/{claim_token}",
-                headers=await _web_headers(),
-            )
-            return resp.json()
+        client = await _get_client()
+        resp = await client.get(
+            f"{WEB_BASE}/api/bot/claims/{claim_token}",
+            headers=await _web_headers(),
+        )
+        return resp.json()
     except Exception as e:  # noqa: BLE001
         logger.warning("fetch_claim error: %s", type(e).__name__)
         return {"ok": False, "error": "claim_lookup_error"}
@@ -229,18 +274,17 @@ async def redeem_claim(claim_token: str, telegram_user_id: int,
     if not WEB_BASE or not WEB_KEY:
         return {"ok": False, "error": "web_not_configured"}
     try:
-        timeout = httpx.Timeout(20.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                f"{WEB_BASE}/api/bot/claims/redeem",
-                headers=await _web_headers(),
-                json={
-                    "claim_token": claim_token,
-                    "telegram_user_id": telegram_user_id,
-                    "telegram_username": telegram_username,
-                },
-            )
-            data = resp.json()
+        client = await _get_client()
+        resp = await client.post(
+            f"{WEB_BASE}/api/bot/claims/redeem",
+            headers=await _web_headers(),
+            json={
+                "claim_token": claim_token,
+                "telegram_user_id": telegram_user_id,
+                "telegram_username": telegram_username,
+            },
+        )
+        data = resp.json()
         if resp.status_code == 409:
             return {"ok": False, "error": "already_claimed_by_another_user"}
         return data
@@ -257,13 +301,12 @@ async def fetch_app_settings() -> dict:
     if hit and time.monotonic() - hit[0] < 300:
         return hit[1]
     try:
-        timeout = httpx.Timeout(15.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                f"{WEB_BASE}/api/bot/settings",
-                headers={"Authorization": f"Bearer {WEB_KEY}"},
-            )
-            data = resp.json()
+        client = await _get_client()
+        resp = await client.get(
+            f"{WEB_BASE}/api/bot/settings",
+            headers={"Authorization": f"Bearer {WEB_KEY}"},
+        )
+        data = resp.json()
         _relay_cache["settings"] = (time.monotonic(), data)
         return data
     except Exception as e:  # noqa: BLE001

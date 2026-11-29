@@ -194,6 +194,7 @@ def _ensure_bot_sync_columns(conn) -> None:
         ("verify_state", "TEXT DEFAULT ''"),
         ("global_sync", "TEXT DEFAULT ''"),
         ("coupon_code", "TEXT DEFAULT ''"),
+        ("claim_id", "TEXT DEFAULT ''"),
     ):
         try:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
@@ -254,6 +255,7 @@ def init_db() -> None:
             verify_state TEXT DEFAULT '',
             global_sync TEXT DEFAULT '',
             coupon_code TEXT DEFAULT '',
+            claim_id TEXT DEFAULT '',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS paper_strikes (
