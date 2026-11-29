@@ -99,6 +99,26 @@ user ──▶ bot.py (Telegram) ──▶ web_sync.py ──▶ Vercel /api/bha
 
 ---
 
+## Deploy-proof setup (cloud config mirror)
+
+Render's disk is ephemeral — every deploy used to reset the bot's setup (batches,
+QRs, coupons, proofs, texts). Fixed with a **config mirror to the web**:
+
+- Bot config (`papers`/secret groups, `qr_codes`, `coupons`, `cross_discounts`,
+  `proofs`, `force_channels`, bot texts + settings allowlist) is snapshotted and
+  pushed to `GET/POST /api/bot/config` (stored in Supabase `app_settings`, never
+  a service role inside the bot — the bot still uses `WEB_API_KEY`).
+- On boot, the bot pulls the latest snapshot and restores it if newer —
+  **deploys never lose the setup**.
+- Any change in the bot admin panel auto-pushes within ~60s (fingerprint-based
+  drift detection, monotonic version, no infinite loops); the web then holds the
+  exact same state.
+- Web → bot: prices already follow the web (`sync_price_from_web` +
+  `web_price_cache`, refreshed every 10 min); maintenance/features come from
+  `/api/bot/settings`.
+- Operational tables (orders/users/strikes) stay local + the log-channel `.db`
+  backup remains as a second safety net.
+
 ## Notes / anti-fraud guarantees
 
 - Global UTR lock: `used_utrs.utr` PK; `bot_mark_verified`, `bot_redeem_claim` are

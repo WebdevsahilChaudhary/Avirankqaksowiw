@@ -769,6 +769,7 @@ async def handle_claim_token(update: Update, context: ContextTypes.DEFAULT_TYPE,
     # it verbatim — never strip, or every legit claim 404s (SEC-F2).
     raw = token
 
+    redeemed_ok = False  # set True ONLY after web redemption succeeds
     try:
         # 1) Lookup — if the link is unknown/expired, say so (never a lie).
         claimed = await web.fetch_claim(raw)
@@ -800,6 +801,7 @@ async def handle_claim_token(update: Update, context: ContextTypes.DEFAULT_TYPE,
                 )
             return
 
+        redeemed_ok = True
         amount_paid = int((redeemed.get("payment") or {}).get("amount_paid") or 0)
         logger.info("claim %s: redeemed ok, amount=%s", web.mask(raw), amount_paid)
 
@@ -864,6 +866,7 @@ async def handle_claim_token(update: Update, context: ContextTypes.DEFAULT_TYPE,
                         (invite, row["id"]),
                     )
                     conn.commit()
+                    eng.mark_db_dirty()
 
         # 6) Deliver. For an already-member, still confirm access clearly.
         if invite:
@@ -903,15 +906,26 @@ async def handle_claim_token(update: Update, context: ContextTypes.DEFAULT_TYPE,
     except Exception as e:  # noqa: BLE001 — NEVER end a claim silently
         logger.error("claim %s crashed: %s: %s", web.mask(raw), type(e).__name__, e, exc_info=True)
         try:
-            await msg.reply_text(
-                "⚠️ <b>Payment verify ho gaya</b>, lekin ek technical glitch aayi.\n"
-                "<b>My VIP Status</b> kholo — vahan aapka link mil jayega, "
-                "ya @Monsterlevi ko message karo (aapki payment linked hai).",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("📦 My VIP Status", callback_data="menu_orders"),
-                ]]),
-            )
+            if redeemed_ok:
+                await msg.reply_text(
+                    "⚠️ <b>Payment verify ho gaya</b>, lekin ek technical glitch aayi.\n"
+                    "<b>My VIP Status</b> kholo — vahan aapka link mil jayega, "
+                    "ya @Monsterlevi ko message karo (aapki payment linked hai).",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("📦 My VIP Status", callback_data="menu_orders"),
+                    ]]),
+                )
+            else:
+                await msg.reply_text(
+                    "⚠️ <b>Kuch gadbad ho gayi</b> ish claim ko process karte waqt.\n"
+                    "Dobara <b>/start</b> dabake try karein; agar payment hui hai toh "
+                    "@Monsterlevi ko message karein — aapka order check kar lenge.",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("📦 My VIP Status", callback_data="menu_orders"),
+                    ]]),
+                )
         except Exception:  # pragma: no cover
             logger.error("claim fallback reply also failed", exc_info=True)
 
@@ -1141,7 +1155,9 @@ async def render_paper_view(
                 inv_link = inv.invite_link
                 conn.execute("UPDATE orders SET invite_link = ? WHERE id = ?", (inv_link, accepted_order["id"]))
                 conn.commit()
-            except TelegramError:
+                eng.mark_db_dirty()
+            except Exception as e:  # noqa: BLE001 — broad catch, same as status recovery
+                logger.warning("paper view invite regen failed: %s", type(e).__name__)
                 inv_link = BRAND_URL
 
         text = (
