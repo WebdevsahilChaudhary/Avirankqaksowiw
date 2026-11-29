@@ -458,7 +458,16 @@ def import_config(payload: dict) -> bool:
         return False
 
 
-_FINGERPRINT_IGNORE = {"exported_at"}
+# Runtime counters are operational state, not config: they change on every QR
+# pick / coupon use and would otherwise cause constant 60s push churn AND count
+# as config drift (triggering noisy restores that regress the counters).
+_FINGERPRINT_IGNORE = {
+    "exported_at",
+    # qr_codes rows
+    "today_count", "total_used", "last_reset_date",
+    # coupons rows
+    "used_count",
+}
 
 
 def config_fingerprint(payload: dict) -> str:

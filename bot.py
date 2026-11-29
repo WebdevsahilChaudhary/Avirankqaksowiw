@@ -2822,8 +2822,10 @@ async def push_config_if_dirty(bot) -> bool:
                 base = 0
         new_version = base + 1
         res = await web.push_config(new_version, local)
-        if not res.get("ok"):
-            logger.warning("config push failed: %s", res.get("error"))
+        # stale/ok:false both mean the mirror did NOT accept this snapshot —
+        # do NOT mark it acknowledged, retry on the next 60s tick.
+        if res.get("stale") or not res.get("ok"):
+            logger.warning("config push rejected: %s", res.get("error") or "stale(remote newer)")
             return False
         eng.set_cloud_version(int(res.get("version") or new_version))
         _last_pushed_fp = local_fp

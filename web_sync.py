@@ -323,6 +323,7 @@ async def fetch_config() -> dict:
         resp = await client.get(
             f"{WEB_BASE}/api/bot/config",
             headers={"Authorization": f"Bearer {WEB_KEY}"},
+            timeout=min(client.timeout.read, 8.0) if getattr(client, "timeout", None) else 8.0,
         )
         data = resp.json()
         if resp.status_code == 200 and data.get("ok"):
