@@ -1344,7 +1344,10 @@ async def pay_paper_start_cb(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
     manual = not (is_auto_verify() and web.is_configured())
-    rows = []
+    if manual:
+        tpl = eng.get_custom_text("pay_options_manual_text")
+    else:
+        rows = []
     if manual:
         rows.append([style_btn(f"📸 Scan QR & Pay ₹{final_price}", "success", callback_data=f"pay_qr:{paper['id']}")])
     else:
@@ -1535,13 +1538,16 @@ async def pay_qr_start_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     user_id = query.from_user.id
     conn = eng.get_db()
     paper = conn.execute("SELECT * FROM papers WHERE id = ? AND active = 1", (paper_id,)).fetchone()
+    pending = conn.execute(
+        "SELECT id FROM orders WHERE user_id = ? AND paper_id = ? AND status = 'pending'", (user_id, paper_id)
+    ).fetchone()
     active_count = conn.execute("SELECT COUNT(*) FROM papers WHERE active = 1").fetchone()[0]
 
     if not paper:
         await safe_answer(query, "Yeh batch ab available nahi hai!", show_alert=True)
         return
     warns, is_banned = get_leave_status(user_id, paper["channel_id"])
-    if is_banned or warns >= 3 or await is_user_in_chat(context.bot, paper["channel_id"], user_id) or get_strikes(user_id, paper_id) >= 3:
+    if is_banned or warns >= 3 or await is_user_in_chat(context.bot, paper["channel_id"], user_id) or get_strikes(user_id, paper_id) >= 3 or pending:
         await render_paper_view(update, context, paper, single_paper_mode=(active_count == 1))
         return
 
@@ -1873,6 +1879,7 @@ async def pending_orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
 def admin_menu_kb() -> InlineKeyboardMarkup:
     maint_lbl = "🔴 Maintenance: ON" if is_maintenance_mode() else "🟢 Maintenance: OFF"
     auto_lbl = "⚙️ Payments: AUTO ✅" if is_auto_verify() else "⚙️ Payments: MANUAL ❌"
+    ocr_lbl = "🤖 OCR: ON ✅" if is_ocr_strict() else "🤖 OCR: OFF ❌"
     proofs_lbl = "🏆 Proofs: ON ✅" if is_proofs_enabled() else "🏆 Proofs: OFF ❌"
     fomo_lbl = "🔥 FOMO: ON ✅" if is_fomo_enabled() else "🔥 FOMO: OFF ❌"
     return InlineKeyboardMarkup([
@@ -1887,6 +1894,7 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(proofs_lbl, callback_data="adm_toggle_proofs"),
             InlineKeyboardButton(fomo_lbl, callback_data="adm_toggle_fomo"),
+            InlineKeyboardButton(ocr_lbl, callback_data="adm_toggle_ocr"),
         ],
         [
             InlineKeyboardButton("📡 Set Log Channel", callback_data="adm_set_log"),
@@ -1971,7 +1979,7 @@ async def render_texts_admin_menu(update: Update) -> None:
         [InlineKeyboardButton("✏️ Edit Payment QR Caption", callback_data="adm_edit_txt:payment_caption")],
         [InlineKeyboardButton("✏️ Edit Support Message", callback_data="adm_edit_txt:support_text")],
         [InlineKeyboardButton("✏️ Edit Payment Options Text", callback_data="adm_edit_txt:pay_options_text")],
-        [InlineKeyboardButton("✏️ Edit QR Payment Caption", callback_data="adm_edit_txt:payment_caption")],
+        [InlineKeyboardButton("✏️ Edit QR (Manual) Payment Caption", callback_data="adm_edit_txt:pay_options_manual_text")],
         [InlineKeyboardButton("🔥 Set FOMO Joined & Seat Numbers", callback_data="adm_edit_fomo_nums")],
         [InlineKeyboardButton("🔄 Reset All Texts to Default", callback_data="adm_reset_txts")],
         [InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm_home")],
