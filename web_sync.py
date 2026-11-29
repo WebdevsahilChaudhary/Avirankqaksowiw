@@ -293,6 +293,47 @@ async def redeem_claim(claim_token: str, telegram_user_id: int,
         return {"ok": False, "error": "redeem_error"}
 
 
+async def push_config(version: int, payload: dict) -> dict:
+    """Push a monotonic config snapshot to the web cloud mirror."""
+    if not WEB_BASE or not WEB_KEY:
+        return {"ok": False, "error": "web_not_configured"}
+    try:
+        client = await _get_client()
+        resp = await client.post(
+            f"{WEB_BASE}/api/bot/config",
+            headers=await _web_headers(),
+            json={"version": int(version), "payload": payload},
+        )
+        data = resp.json()
+        if resp.status_code == 200 and data.get("ok"):
+            return data
+        logger.warning("push_config failed: status=%s body=%s", resp.status_code, str(data)[:160])
+        return {"ok": False, "error": str(data.get("error") or "push_failed")}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("push_config error: %s", type(e).__name__)
+        return {"ok": False, "error": "push_error"}
+
+
+async def fetch_config() -> dict:
+    """Fetch the latest config snapshot + version from the web cloud mirror."""
+    if not WEB_BASE or not WEB_KEY:
+        return {"ok": False, "error": "web_not_configured"}
+    try:
+        client = await _get_client()
+        resp = await client.get(
+            f"{WEB_BASE}/api/bot/config",
+            headers={"Authorization": f"Bearer {WEB_KEY}"},
+        )
+        data = resp.json()
+        if resp.status_code == 200 and data.get("ok"):
+            return data
+        logger.warning("fetch_config failed: status=%s body=%s", resp.status_code, str(data)[:160])
+        return {"ok": False, "error": str(data.get("error") or "fetch_failed")}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("fetch_config error: %s", type(e).__name__)
+        return {"ok": False, "error": "fetch_error"}
+
+
 async def fetch_app_settings() -> dict:
     """Public display settings from the web (price/features/seats). Cached 5m."""
     if not WEB_BASE or not WEB_KEY:

@@ -372,6 +372,129 @@ def get_web_sync():
     return _web_sync
 
 
+# ── CLOUD CONFIG MIRROR (deploy-proof bot setup) ──
+# Render's disk is ephemeral: every deploy starts with an empty SQLite file,
+# which used to mean re-setting up batches/QRs/coupons/texts by hand. The bot
+# now mirrors its CONFIG tables to the web (via /api/bot/config) and restores
+# them on boot, so a deploy never resets the setup.
+#
+# Exported (config): settings allowlist + txt_*, papers, qr_codes, proofs,
+#   coupons, cross_discounts, force_channels.
+# NOT exported (operational/runtime): orders, users, leave_warns, paper_strikes,
+#   user_applied_coupons, coupon_usages, qr_rr_idx, web_price_cache — those stay
+#   local (and the whole-file log-channel backup still covers them).
+
+import hashlib as _hashlib
+import json as _json
+
+CONFIG_EXPORT_SETTINGS = {
+    "maintenance_mode", "ocr_strict", "proofs_enabled", "fomo_enabled",
+    "fomo_base_joined", "fomo_seats_cap", "auto_verify", "web_vip_paper_id",
+    "sync_price_from_web", "allow_offline_accept", "global_qr", "log_channel_id",
+    "fj_seeded",
+}
+
+CONFIG_TABLES = ("papers", "qr_codes", "proofs", "coupons", "cross_discounts", "force_channels")
+
+CONFIG_SCHEMA = 1
+
+
+def _export_settings() -> dict:
+    conn = get_db()
+    rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    out = {}
+    for r in rows:
+        k = r["key"]
+        if k.startswith("txt_") or k in CONFIG_EXPORT_SETTINGS:
+            out[k] = r["value"]
+    return out
+
+
+def export_config() -> dict:
+    """Snapshot every config table + config settings (pure data, no runtime state)."""
+    conn = get_db()
+    payload = {"schema": CONFIG_SCHEMA, "settings": _export_settings()}
+    for table in CONFIG_TABLES:
+        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        payload[table] = [dict(r) for r in rows]
+    payload["exported_at"] = datetime.now(timezone.utc).isoformat()
+    return payload
+
+
+def import_config(payload: dict) -> bool:
+    """Atomically replace config tables + merge config settings from a snapshot.
+    Operational tables (orders/users/...) are untouched. Returns True on success."""
+    if not payload or payload.get("schema") != CONFIG_SCHEMA:
+        return False
+    conn = get_db()
+    try:
+        conn.execute("BEGIN")
+        # settings: merge (never delete settings the payload does not know)
+        for k, v in (payload.get("settings") or {}).items():
+            if k.startswith("txt_") or k in CONFIG_EXPORT_SETTINGS:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (k, str(v)),
+                )
+        # config tables: full replace preserving ids (orders.paper_id stays valid)
+        for table in CONFIG_TABLES:
+            conn.execute(f"DELETE FROM {table}")
+            for row in payload.get(table) or []:
+                cols = list(row.keys())
+                placeholders = ",".join("?" for _ in cols)
+                conn.execute(
+                    f"INSERT INTO {table} ({','.join(cols)}) VALUES ({placeholders})",
+                    [row[c] for c in cols],
+                )
+        conn.execute("COMMIT")
+        reload_memory_caches()
+        return True
+    except Exception as e:  # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:  # pragma: no cover
+            pass
+        logger.error("import_config failed: %s: %s", type(e).__name__, e)
+        return False
+
+
+_FINGERPRINT_IGNORE = {"exported_at"}
+
+
+def config_fingerprint(payload: dict) -> str:
+    """Deterministic hash of a snapshot — used to detect config drift cheaply.
+
+    Temporal/runtime keys (exported_at) are stripped so identical configs always
+    produce the same fingerprint (otherwise the 60s push job would loop forever)."""
+    def _strip(obj):
+        if isinstance(obj, dict):
+            return {k: _strip(v) for k, v in obj.items() if k not in _FINGERPRINT_IGNORE}
+        if isinstance(obj, list):
+            return [_strip(i) for i in obj]
+        return obj
+    canonical = _json.dumps(_strip(payload), sort_keys=True, separators=(",", ":"), default=str)
+    return _hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def cloud_version() -> int:
+    try:
+        row = get_db().execute("SELECT value FROM settings WHERE key = 'cloud_config_version'").fetchone()
+        return int(row["value"]) if row and str(row["value"]).isdigit() else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def set_cloud_version(version: int) -> None:
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('cloud_config_version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (str(int(version)),),
+    )
+    conn.commit()
+    SETTINGS_CACHE["cloud_config_version"] = str(int(version))
+
+
 # ── DISCOUNT & AUTO CROSS-SELL ENGINE ──
 def calculate_student_price(user_id: int, paper: sqlite3.Row) -> tuple[int, int, str]:
     conn = get_db()

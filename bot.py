@@ -2751,6 +2751,73 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     logger.error("Unhandled exception:", exc_info=context.error)
 
 
+# ── CLOUD CONFIG MIRROR (deploy-proof, web<->bot) ──
+_last_pushed_fp: str = ""
+
+
+async def restore_config_from_cloud(bot) -> bool:
+    """Boot-time restore: pull the latest config snapshot from the web mirror
+    and import it if it is newer than local. Makes deploys self-healing."""
+    if not web.is_configured():
+        return False
+    remote = await web.fetch_config()
+    if not remote.get("ok") or not remote.get("payload"):
+        return False
+    try:
+        remote_ver = int(remote.get("version") or 0)
+    except (TypeError, ValueError):
+        return False
+
+    local = eng.export_config()
+    remote_fp = eng.config_fingerprint(remote["payload"])
+    local_fp = eng.config_fingerprint(local)
+    if remote_fp == local_fp:
+        return False  # already in sync
+
+    if remote_ver >= eng.cloud_version():
+        if eng.import_config(remote["payload"]):
+            eng.set_cloud_version(remote_ver)
+            global _last_pushed_fp
+            _last_pushed_fp = eng.config_fingerprint(eng.export_config())
+            logger.info("config restored from cloud (version %s)", remote_ver)
+            await send_log_message(bot, f"☁️ <b>Config restored from web mirror</b> (v{remote_ver}) — setup survived the deploy!")
+            return True
+    return False
+
+
+async def push_config_if_dirty(bot) -> bool:
+    """Periodic push: whenever local config differs from the last acknowledged
+    snapshot, upload it (monotonic version) so the web always has the same
+    state as the bot — one place changes, everywhere reflects it."""
+    if not web.is_configured():
+        return False
+    try:
+        local = eng.export_config()
+        local_fp = eng.config_fingerprint(local)
+        global _last_pushed_fp
+        if local_fp == _last_pushed_fp:
+            return False  # nothing changed
+        remote = await web.fetch_config()
+        base = 0
+        if remote.get("ok"):
+            try:
+                base = int(remote.get("version") or 0)
+            except (TypeError, ValueError):
+                base = 0
+        new_version = base + 1
+        res = await web.push_config(new_version, local)
+        if not res.get("ok"):
+            logger.warning("config push failed: %s", res.get("error"))
+            return False
+        eng.set_cloud_version(int(res.get("version") or new_version))
+        _last_pushed_fp = local_fp
+        logger.info("config pushed to web mirror (v%s)", res.get("version"))
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("push_config_if_dirty error: %s", type(e).__name__)
+        return False
+
+
 async def sync_web_price_task(app) -> None:
     """Every 10 min (if configured + enabled), refresh web price cache so bot
     pricing follows the web's secret_group_price."""
@@ -2778,7 +2845,18 @@ async def post_init_hook(application: Application) -> None:
         pass
     await application.bot.delete_webhook(drop_pending_updates=False)
     await auto_restore_from_log_channel(application.bot)
+    # Deploy-proof setup: pull the latest config from the web mirror first, then
+    # keep pushing every change up every 60s so the mirror never goes stale.
+    try:
+        await restore_config_from_cloud(application.bot)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("boot config restore skipped: %s", type(e).__name__)
     if application.job_queue:
+        application.job_queue.run_repeating(
+            lambda ctx: push_config_if_dirty(ctx.bot),
+            interval=60,
+            first=20,
+        )
         application.job_queue.run_repeating(
             lambda ctx: send_log_channel_backup(ctx.bot, "Periodic Cloud Sync") if eng.dirty_flag else None,
             interval=600,
