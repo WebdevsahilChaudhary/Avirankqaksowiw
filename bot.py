@@ -275,7 +275,10 @@ async def is_user_in_chat(bot, chat_identifier: str | int, user_id: int, use_cac
         ) or (member.status == ChatMemberStatus.RESTRICTED and getattr(member, "is_member", False))
         eng.CHANNEL_MEMBER_CACHE[cache_key] = (is_mem, now + (300.0 if is_mem else 5.0))
         return is_mem
-    except TelegramError:
+    except Exception as e:  # noqa: BLE001 — treat ANY lookup failure as not-a-member
+        # Must never propagate: a raw ValueError/TypeError here would crash the
+        # calling flow (e.g. claim) silently via error_handler.
+        logger.warning("is_user_in_chat(%s) check failed: %s: %s", chat_identifier, type(e).__name__, e)
         return False
 
 
@@ -677,7 +680,7 @@ async def check_access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             f"⏳ <i>Kripya 5 minute baad dubara try karein.</i>"
         )
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📢 Join Official Channel", url=BRAND_URL)],
+            [style_btn("📢 Join Official Channel", "success", url=BRAND_URL)],
             [InlineKeyboardButton("🔄 Check Again", callback_data="menu_main")],
         ])
         await safe_answer(update.callback_query, "🛠️ Bot abhi maintenance me hai!", show_alert=True)
@@ -699,8 +702,8 @@ async def check_access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         eng.FORCE_JOIN_CACHE[user.id] = now + 600.0
         return True
 
-    buttons = [[InlineKeyboardButton(f"📢 Join {ch['title']}", url=ch["invite_url"])] for ch in missing]
-    buttons.append([InlineKeyboardButton("✅ Maine Join Kar Liya (Verify)", callback_data="verify_join")])
+    buttons = [[style_btn(f"📢 Join {ch['title']}", "success", url=ch["invite_url"])] for ch in missing]
+    buttons.append([style_btn("✅ Maine Join Kar Liya (Verify)", "success", callback_data="verify_join")])
     msg_text = (
         f"🔒 <b>Ruko Dost! Official Channel Join Karna Zaroori Hai</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -750,120 +753,167 @@ def _claim_throttle(user_id: int) -> bool:
 
 
 # ── USER FLOW HANDLERS ──
-async def handle_claim_token(update: Update, token: str) -> None:
+async def handle_claim_token(update: Update, context: ContextTypes.DEFAULT_TYPE, token: str) -> None:
     """Web-paid buyer tapped t.me/<bot>?start=vip_<token>: bind their Telegram
-    ID to the web payment, then issue group access (reuses the accept path)."""
+    ID to the web payment, then issue group access (reuses the accept path).
+
+    Delivery guarantee: every branch either replies to the user or logs a
+    crash and sends a catch-all recovery message — the buyer NEVER leaves
+    silently without a link or a clear next step (bug: silent claim + no
+    invite)."""
     user = update.effective_user
     msg = update.effective_message
+    bot = context.bot  # guaranteed; update.get_bot() can be None in some PTB paths
 
     # Web stores the FULL prefixed claim token (vip_<base64url>) and matches
     # it verbatim — never strip, or every legit claim 404s (SEC-F2).
     raw = token
 
-    # 1) Lookup — if the link is unknown/expired, say so (never a lie).
-    claimed = await web.fetch_claim(raw)
-    if not claimed.get("ok"):
-        await msg.reply_text(
-            "⚠️ <b>Yeh VIP claim link valid nahi hai ya expire ho chuka hai.</b>\n"
-            "Web se naya link le ke dobara try karein, ya @Monsterlevi se help lein.",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    # 2) Bind the payment to THIS Telegram account (ownership proof).
-    redeemed = await web.redeem_claim(raw, user.id, user.username)
-    if not redeemed.get("ok"):
-        err = redeemed.get("error", "")
-        if err == "already_claimed_by_another_user":
+    try:
+        # 1) Lookup — if the link is unknown/expired, say so (never a lie).
+        claimed = await web.fetch_claim(raw)
+        if not claimed.get("ok"):
+            logger.info("claim %s: lookup failed (%s)", web.mask(raw), claimed.get("error"))
             await msg.reply_text(
-                "🚫 Yeh VIP entry already kisi aur Telegram account se linked hai. "
-                "@Monsterlevi se contact karein.",
+                "⚠️ <b>Yeh VIP claim link valid nahi hai ya expire ho chuka hai.</b>\n"
+                "Web se naya link le ke dobara try karein, ya @Monsterlevi se help lein.",
                 parse_mode=ParseMode.HTML,
+            )
+            return
+
+        # 2) Bind the payment to THIS Telegram account (ownership proof).
+        redeemed = await web.redeem_claim(raw, user.id, user.username)
+        if not redeemed.get("ok"):
+            err = redeemed.get("error", "")
+            logger.info("claim %s: redeem failed (%s)", web.mask(raw), err)
+            if err == "already_claimed_by_another_user":
+                await msg.reply_text(
+                    "🚫 Yeh VIP entry already kisi aur Telegram account se linked hai. "
+                    "@Monsterlevi se contact karein.",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await msg.reply_text(
+                    "⚠️ Aapka payment verify toh ho gaya, lekin access link thodi der ke liye "
+                    "unavailable hai. /start dabake dobara try karein ya @Monsterlevi se help lein.",
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
+        amount_paid = int((redeemed.get("payment") or {}).get("amount_paid") or 0)
+        logger.info("claim %s: redeemed ok, amount=%s", web.mask(raw), amount_paid)
+
+        # 3) Resolve the VIP paper: web_vip_paper_id setting preferred, else first active.
+        vp_id = get_setting("web_vip_paper_id", "")
+        paper_id = int(vp_id) if vp_id.isdigit() else None
+        conn = eng.get_db()
+        paper = None
+        if paper_id:
+            paper = conn.execute("SELECT * FROM papers WHERE id = ? AND active = 1", (paper_id,)).fetchone()
+        if not paper:
+            paper = conn.execute("SELECT * FROM papers WHERE active = 1 ORDER BY id ASC LIMIT 1").fetchone()
+        if not paper:
+            await msg.reply_text(
+                "⚠️ Koi VIP batch configured nahi hai. @Monsterlevi se baat karein.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        # 4) Reuse an existing accepted order, else create one (gate/join approver depends on it).
+        row = conn.execute(
+            "SELECT * FROM orders WHERE user_id = ? AND paper_id = ? AND status = 'accepted' LIMIT 1",
+            (user.id, paper["id"]),
+        ).fetchone()
+        if not row:
+            cur = conn.execute(
+                """INSERT INTO orders (user_id, paper_id, amount, screenshot_file_id, photo_unique_id,
+                   img_hash, utr, qr_label, status, verify_state, global_sync, coupon_code)
+                   VALUES (?, ?, ?, '', '', '', ?, 'Web Claim', 'accepted', 'web_claim', 'synced', '')""",
+                (user.id, paper["id"], amount_paid or paper["price"], raw),
+            )
+            eng.mark_db_dirty()
+            row = conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
+        else:
+            conn.execute(
+                "UPDATE orders SET global_sync = 'synced', verify_state = 'web_claim' WHERE id = ?",
+                (row["id"],),
+            )
+        conn.commit()
+
+        already_joined = await is_user_in_chat(bot, paper["channel_id"], user.id, use_cache=False)
+        invite = ""
+
+        # 5) Only generate a fresh invite if the user is NOT already inside the
+        # channel. Persist every invite_link we mint so My VIP Status (and the
+        # paper view) can surface it later even if this message fails to send.
+        if not already_joined:
+            try:
+                inv = await bot.create_chat_invite_link(
+                    chat_id=paper["channel_id"],
+                    creates_join_request=True,
+                    expire_date=datetime.now(timezone.utc) + timedelta(days=7),
+                    name=f"Web VIP Claim - {user.id}",
+                )
+                invite = inv.invite_link
+            except Exception as e:  # noqa: BLE001
+                logger.warning("claim %s: invite link failed (%s: %s)", web.mask(raw), type(e).__name__, e)
+            else:
+                if invite:
+                    conn.execute(
+                        "UPDATE orders SET invite_link = ? WHERE id = ?",
+                        (invite, row["id"]),
+                    )
+                    conn.commit()
+
+        # 6) Deliver. For an already-member, still confirm access clearly.
+        if invite:
+            await msg.reply_text(
+                "🎉 <b>Aapka payment verify ho gaya & VIP access ready hai!</b>\n\n"
+                "Neeche <b>Request to Join</b> button dabayein — main aapko turant approve kar dunga.\n\n"
+                f"<i>Paper: {paper['name']} · Amount: ₹{amount_paid}</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    style_btn("🟢 Request to Join VIP", "success", url=invite),
+                ]]),
+            )
+        elif already_joined:
+            await msg.reply_text(
+                "✅ <b>Payment verify ho gaya!</b> Aap is Secret Group ke member hain — "
+                "neeche button se seedha group kholen:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    style_btn(f"📂 Open {paper['name']}", "success", url=format_private_channel_open_link(paper["channel_id"], BRAND_URL)),
+                ], [
+                    InlineKeyboardButton("📦 My VIP Status", callback_data="menu_orders"),
+                ]]),
             )
         else:
+            # Invite generation failed (no admin right / wrong channel). Give the
+            # user a recovery path instead of a dead-end.
+            logger.warning("claim %s: no invite available (not joined, link failed)", web.mask(raw))
             await msg.reply_text(
-                "⚠️ Aapka payment verify toh ho gaya, lekin access link thodi der ke liye "
-                "unavailable hai. /start dabake dobara try karein ya @Monsterlevi se help lein.",
+                "✅ Apka payment verify ho gaya! Lekin join link abhi generate nahi ho paya.\n"
+                "Koi baat nahi — <b>My VIP Status</b> kholo; wahan se link aa jayega, "
+                "ya @Monsterlevi se turant milega (Order aapke account se linked hai).",
                 parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("📦 My VIP Status", callback_data="menu_orders"),
+                ]]),
             )
-        return
-
-    amount_paid = int((redeemed.get("payment") or {}).get("amount_paid") or 0)
-
-    # 3) Resolve the VIP paper: web_vip_paper_id setting preferred, else first active.
-    vp_id = get_setting("web_vip_paper_id", "")
-    paper_id = int(vp_id) if vp_id.isdigit() else None
-    conn = eng.get_db()
-    paper = None
-    if paper_id:
-        paper = conn.execute("SELECT * FROM papers WHERE id = ? AND active = 1", (paper_id,)).fetchone()
-    if not paper:
-        paper = conn.execute("SELECT * FROM papers WHERE active = 1 ORDER BY id ASC LIMIT 1").fetchone()
-    if not paper:
-        await msg.reply_text(
-            "⚠️ Koi VIP batch configured nahi hai. @Monsterlevi se baat karein.",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    # 4) Reuse an existing accepted order, else create one (gate/join approver depends on it).
-    row = conn.execute(
-        "SELECT * FROM orders WHERE user_id = ? AND paper_id = ? AND status = 'accepted' LIMIT 1",
-        (user.id, paper["id"]),
-    ).fetchone()
-    if not row:
-        cur = conn.execute(
-            """INSERT INTO orders (user_id, paper_id, amount, screenshot_file_id, photo_unique_id,
-               img_hash, utr, qr_label, status, verify_state, global_sync, coupon_code)
-               VALUES (?, ?, ?, '', '', '', ?, 'Web Claim', 'accepted', 'web_claim', 'synced', '')""",
-            (user.id, paper["id"], amount_paid or paper["price"], raw),
-        )
-        eng.mark_db_dirty()
-        row = conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
-    else:
-        conn.execute(
-            "UPDATE orders SET global_sync = 'synced', verify_state = 'web_claim' WHERE id = ?",
-            (row["id"],),
-        )
-    conn.commit()
-
-    # 5) Deliver the Request-to-Join invite link (same as the owner accept path).
-    bot_obj = await update.get_bot()
-    already_joined = await is_user_in_chat(bot_obj, paper["channel_id"], user.id, use_cache=False)
-    invite = ""
-    if not already_joined:
+    except Exception as e:  # noqa: BLE001 — NEVER end a claim silently
+        logger.error("claim %s crashed: %s: %s", web.mask(raw), type(e).__name__, e, exc_info=True)
         try:
-            inv = await bot_obj.create_chat_invite_link(
-                chat_id=paper["channel_id"],
-                creates_join_request=True,
-                expire_date=datetime.now(timezone.utc) + timedelta(days=7),
-                name=f"Web VIP Claim - {user.id}",
+            await msg.reply_text(
+                "⚠️ <b>Payment verify ho gaya</b>, lekin ek technical glitch aayi.\n"
+                "<b>My VIP Status</b> kholo — vahan aapka link mil jayega, "
+                "ya @Monsterlevi ko message karo (aapki payment linked hai).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("📦 My VIP Status", callback_data="menu_orders"),
+                ]]),
             )
-            invite = inv.invite_link
-        except Exception as e:  # noqa: BLE001
-            logger.warning("claim invite link failed: %s", type(e).__name__)
-
-    if invite:
-        conn.execute(
-            "UPDATE orders SET invite_link = ? WHERE id = ?",
-            (invite, row["id"]),
-        )
-        conn.commit()
-        await msg.reply_text(
-            "🎉 <b>Aapka payment verify ho gaya & VIP access ready hai!</b>\n\n"
-            "Neeche <b>Request to Join</b> button dabayein — main aapko turant approve kar dunga.\n\n"
-            f"<i>Paper: {paper['name']} · Amount: ₹{amount_paid}</i>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("🟢 Request to Join VIP", url=invite),
-            ]]),
-        )
-    else:
-        await msg.reply_text(
-            "✅ Payment verify ho gaya! Aap already group member hain ya link generate nahi ho paya — "
-            "@Monsterlevi se contact karein.",
-            parse_mode=ParseMode.HTML,
-        )
+        except Exception:  # pragma: no cover
+            logger.error("claim fallback reply also failed", exc_info=True)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -879,7 +929,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "⏳ Kripya thodi der wait karke dobara try karein."
             )
             return
-        await handle_claim_token(update, args[0])
+        await handle_claim_token(update, context, args[0])
         return
 
     context.user_data.clear()
@@ -918,7 +968,7 @@ async def show_proofs_gallery_cb(update: Update, context: ContextTypes.DEFAULT_T
             "🌟 Last year <b>100+ students</b> scored <b>90%+ in Boards</b> studying from our Secret Group!\n\n"
             "<i>(Owner abhi screenshots update kar rahe hain — tab tak aap niche click karke Secret Group join kar sakte hain!)</i>",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔥 JOIN SECRET GROUP NOW", callback_data="menu_browse")],
+                [style_btn("🔥 JOIN SECRET GROUP NOW", "success", callback_data="menu_browse")],
                 [InlineKeyboardButton("⬅️ Back to Home", callback_data="menu_main")],
             ]),
         )
@@ -1072,7 +1122,7 @@ async def render_paper_view(
             f"👇 Neeche button pe tap karke seedha Secret Group open karein:"
         )
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"📂 Open {paper['name']}", url=direct_url)],
+            [style_btn(f"📂 Open {paper['name']}", "success", url=direct_url)],
             [InlineKeyboardButton("🔄 Refresh Status", callback_data=f"chk_paper_join:{paper_id}")],
             [InlineKeyboardButton(back_label, callback_data=back_cb)],
         ])
@@ -1102,8 +1152,8 @@ async def render_paper_view(
             f"👇 Neeche <b>Request to Join Secret Group</b> pe click karo — <b>Bot aapki ID ko 1 second me Automatically Approve kar dega!</b>"
         )
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"🚀 Request to Join {paper['name']}", url=inv_link)],
-            [InlineKeyboardButton("✅ Maine Join Kar Liya (Check Status)", callback_data=f"chk_paper_join:{paper_id}")],
+            [style_btn(f"🚀 Request to Join {paper['name']}", "success", url=inv_link)],
+            [style_btn("✅ Maine Join Kar Liya (Check Status)", "success", callback_data=f"chk_paper_join:{paper_id}")],
             [InlineKeyboardButton(back_label, callback_data=back_cb)],
         ])
         await ui_render(update, text, reply_markup=kb)
@@ -1273,7 +1323,7 @@ async def show_user_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             update,
             "📦 <b>My VIP Entry Status</b>\n━━━━━━━━━━━━━━━━━━━━━━━━\nAapne abhi tak Secret Group join nahi kiya hai.",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔥 JOIN SECRET GROUP NOW", callback_data="menu_browse")],
+                [style_btn("🔥 JOIN SECRET GROUP NOW", "success", callback_data="menu_browse")],
                 [InlineKeyboardButton("⬅️ Back to Home", callback_data="menu_main")],
             ]),
         )
@@ -1290,16 +1340,51 @@ async def show_user_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         line = f"🔹 <b>Order #{r['id']}</b> — {clean(r['paper_name'])} (₹{paid_amt}) | {st}{warn_str}"
         if r["status"] == "accepted" and r["channel_id"] and not is_banned:
             joined = await is_user_in_chat(context.bot, r["channel_id"], user_id)
+            inv_link = r["invite_link"] or ""
+            recovered = False
             if joined:
-                open_url = format_private_channel_open_link(r["channel_id"], r["invite_link"] or BRAND_URL)
+                open_url = format_private_channel_open_link(r["channel_id"], inv_link or BRAND_URL)
                 line += f"\n   ✅ <a href=\"{clean(open_url)}\">Open Secret Group</a>"
-                btns.append([InlineKeyboardButton(f"📂 Open {r['paper_name']}", url=open_url)])
-            elif r["invite_link"]:
-                line += f"\n   ⚠️ <a href=\"{clean(r['invite_link'])}\">Click Here to Request Join (Auto-Approve)</a>"
-                btns.append([InlineKeyboardButton(f"🚀 Request Join: {r['paper_name']}", url=r["invite_link"])])
+                btns.append([style_btn(f"📂 Open {r['paper_name']}", "success", url=open_url)])
+            else:
+                # RECOVERY: paid + approved but link was never delivered (or user
+                # left) → mint a fresh join link NOW, persist it, and proactively
+                # DM it so nobody is ever left without their group link.
+                if not inv_link:
+                    try:
+                        inv = await context.bot.create_chat_invite_link(
+                            chat_id=r["channel_id"],
+                            creates_join_request=True,
+                            expire_date=datetime.now(timezone.utc) + timedelta(days=7),
+                            name=f"VIP Order #{r['id']} - {user_id}",
+                        )
+                        inv_link = inv.invite_link
+                        eng.get_db().execute(
+                            "UPDATE orders SET invite_link = ? WHERE id = ?", (inv_link, r["id"])
+                        )
+                        eng.get_db().commit()
+                        eng.mark_db_dirty()
+                        recovered = True
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("status invite regen failed: %s", type(e).__name__)
+                if inv_link:
+                    line += f"\n   ⚠️ <a href=\"{clean(inv_link)}\">Click Here to Request Join (Auto-Approve)</a>"
+                    btns.append([style_btn(f"🚀 Request Join: {r['paper_name']}", "success", url=inv_link)])
+                    if recovered:
+                        try:
+                            await context.bot.send_message(
+                                chat_id=user_id,
+                                text=f"🎉 <b>Payment Verified!</b> Yeh raha {clean(r['paper_name'])} ka <b>Request-to-Join</b> link:",
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=InlineKeyboardMarkup([[
+                                    style_btn(f"🟢 Request to Join {r['paper_name']}", "success", url=inv_link),
+                                ]]),
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
         lines.append(line)
     btns.append([InlineKeyboardButton("🔄 Refresh Status", callback_data="menu_orders")])
-    btns.append([InlineKeyboardButton("⬅️ Back to Home", callback_data="menu_main")])
+    btns.append([style_btn("🏠 Back to Home", "primary", callback_data="menu_main")])
     await ui_render(update, "\n\n".join(lines), reply_markup=InlineKeyboardMarkup(btns))
 
 
