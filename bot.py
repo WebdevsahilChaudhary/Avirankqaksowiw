@@ -28,8 +28,10 @@ from telegram.ext import (
 )
 
 import secret_engine as eng
+import web_sync as web
 
 warnings.filterwarnings("ignore", category=PTBUserWarning)
+eng.set_web_sync(web)
 
 # ── STRICT ENVIRONMENT VARIABLES (SET IN RENDER DASHBOARD) ──
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -712,9 +714,36 @@ def render_welcome_message(first_name: str) -> str:
 
 
 # ── USER FLOW HANDLERS ──
+async def handle_claim_token(update: Update, token: str) -> None:
+    """Web-paid buyer tapped t.me/<bot>?start=vip_<token>: bind their Telegram
+    ID to the web payment, then issue group access (reuses the accept path)."""
+    user = update.effective_user
+    msg = update.effective_message
+    claimed = await web.fetch_claim(token)
+    if not claimed.get("ok"):
+        await msg.reply_text(
+            "🎉 <b>Aapka payment verify ho gaya & VIP access ready hai!</b>\n\n"
+            "Neelche <b>Request to Join</b> button dabayein — main aapko turant approve kar dunga.\n\n"
+            f"<i>Paper: {paper['name']} · Amount: ₹{amount_paid}</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🟢 Request to Join VIP", url=invite),
+            ]]),
+        )
+    else:
+        await msg.reply_text("✅ Payment verify ho gaya! Aap already group member hain ya link generate nahi ho paya — @Monsterlevi se contact karein.", parse_mode=ParseMode.HTML)
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_message and update.effective_message.chat.type != "private":
         return
+
+    # Web claim deep-link: t.me/<bot>?start=vip_<token> → redeem entry.
+    args = context.args
+    if args and args[0].startswith("vip_"):
+        await handle_claim_token(update, args[0])
+        return
+
     context.user_data.clear()
     if not await check_access_gate(update, context):
         return
@@ -1246,16 +1275,58 @@ async def create_and_dispatch_order(
     used_coupon = eng.consume_user_coupon_on_order(user.id, paper_id)
     cur = conn.execute(
         """
-        INSERT INTO orders (user_id, paper_id, amount, screenshot_file_id, photo_unique_id, img_hash, utr, qr_label, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        INSERT INTO orders (user_id, paper_id, amount, screenshot_file_id, photo_unique_id, img_hash, utr, qr_label, status, coupon_code)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
         """,
-        (user.id, paper_id, final_price, photo_id, photo_unique_id, img_hash, final_utr, qr_label),
+        (user.id, paper_id, final_price, photo_id, photo_unique_id, img_hash, final_utr, qr_label, used_coupon or ""),
     )
     order_id = cur.lastrowid
     conn.commit()
 
     increment_qr_usage(qr_pool_id)
     eng.mark_db_dirty()
+
+    # ── AUTO-VERIFY via web relay (BharatPe, Indian egress) ──
+    auto_ok = False
+    auto_reason = ""
+    auto_state = ""
+    if get_setting("auto_verify", "1") in ("1", "true", "yes") and web.is_configured():
+        if re.fullmatch(r"\d{12}", final_utr):
+            created_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            vres = await web.verify_utr_via_relay(final_utr, final_price, created_ms)
+            if vres.get("verified"):
+                granted, reason = await claim_and_grant(context, None, order_id, verify_state="auto_ok")
+                if granted:
+                    auto_ok = True
+                    auto_state = "auto_ok"
+                else:
+                    auto_state = "auto_rejected"
+                    auto_reason = reason
+            else:
+                auto_state = "manual"
+                auto_reason = vres.get("reason") or "not_verified"
+        else:
+            auto_state = "manual"  # no 12-digit UTR → owner decides
+    else:
+        auto_state = "manual"  # auto-verify disabled or not configured
+
+    if auto_ok:
+        await msg.reply_text(
+            "🎉 <b>Payment Auto-Verified! VIP Access Ready!</b>\n\n"
+            "Aapka payment BharatPe se confirm ho chuka hai. Neelche button se"
+            " <b>Request to Join</b> dabayein — turant approve ho jayega.",
+            parse_mode=ParseMode.HTML,
+        )
+        log_cid = get_log_channel_id() or OWNER_ID
+        await send_log_message(
+            context.bot,
+            f"🤖 <b>Auto-Approved</b> — Order #{order_id}\n"
+            f"👤 <a href=\"tg://user?id={user.id}\">{clean(user.full_name)}</a> (@{clean(user.username) if user.username else 'no-username'})\n"
+            f"📘 {clean(paper['name'])} · ₹{final_price}\n"
+            f"🔢 UTR: <code>{clean(final_utr)}</code>",
+        )
+        context.user_data.clear()
+        return
 
     await ui_render(
         update,
@@ -1277,6 +1348,15 @@ async def create_and_dispatch_order(
     utr_disp = f"<code>{clean(final_utr)}</code>" if final_utr != "NO-UTR" else "<i>Not found</i>"
     disc_tag = f"\n🎁 <b>Discount:</b> {clean(disc_reason or used_coupon)}" if final_price < base_price else ""
 
+    if auto_state == "auto_rejected" and auto_reason == "reused":
+        state_badge = "\n🚫 <b>UTR ALREADY USED</b> — web/bot dono me globally locked"
+    elif auto_state == "auto_rejected":
+        state_badge = "\n🤖 <b>MONEY OK BUT AUTO-ACCEPT FAILED</b>"
+    elif web.is_configured() and auto_state == "manual":
+        state_badge = "\n🤖 <b>AUTO-VERIFY MANUAL</b> — relay ne match nahi kiya, owner check kare"
+    else:
+        state_badge = ""
+
     log_caption = (
         f"🔔 <b>Secret Group Entry Proof — Order #{order_id}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1284,12 +1364,90 @@ async def create_and_dispatch_order(
         f"🆔 <b>User ID:</b> <code>{user.id}</code>\n"
         f"📘 <b>Paper:</b> {clean(paper['name'])} (₹{final_price}){disc_tag}\n"
         f"🎯 <b>Paid On QR:</b> <b>{clean(qr_label)}</b>\n"
-        f"🤖 <b>OCR:</b> {ocr_badge} | 🔢 <b>UTR:</b> {utr_disp}"
+        f"🤖 <b>OCR:</b> {ocr_badge} | 🔢 <b>UTR:</b> {utr_disp}{state_badge}"
     )
     await send_order_card_reliably(
         context.bot, log_cid, photo_id, log_caption, build_owner_order_kb(order_id, user.id, user.username), order_id
     )
     context.user_data.clear()
+
+
+# ── SHARED: GLOBAL UTR CLAIM + GROUP ACCESS ──
+async def claim_and_grant(context, order, order_id: int, verify_state: str = "manual") -> tuple[bool, str]:
+    """Attempt the GLOBAL used_utrs claim for an order's UTR, then (on success
+    or allowed offline) grant VIP access exactly like the owner accept path.
+
+    Returns (granted, reason):
+      granted=True  → user got access (order already flipped to accepted)
+      granted=False → reason in {"reused","claim_failed","not_found","no_utr"}
+    """
+    conn = eng.get_db()
+    order_row = conn.execute(
+        "SELECT * FROM orders WHERE id = ?", (order_id,)
+    ).fetchone()
+    if not order_row:
+        return False, "not_found"
+
+    utr_val = str(order_row["utr"] or "").strip()
+    amount = int(order_row["amount"] or 0)
+    user_id = int(order_row["user_id"])
+    paper_id = int(order_row["paper_id"])
+    paper = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    if not paper:
+        return False, "not_found"
+
+    uname = None
+    u_row = conn.execute("SELECT username FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    if u_row and u_row["username"]:
+        uname = u_row["username"]
+
+    # 1) Global claim — the ONLY fraud decision (used_utrs PK).
+    coupon_code = str(order_row["coupon_code"] or "").strip() or None
+    if re.fullmatch(r"\d{12}", utr_val):
+        ok, err, _ = await web.claim_global_utr(
+            utr_val, amount, user_id, uname, f"BOT-{order_id}", coupon_code
+        )
+        if not ok:
+            if err == "duplicate_utr":
+                conn.execute(
+                    "UPDATE orders SET verify_state = 'reused' WHERE id = ?", (order_id,)
+                )
+                conn.commit()
+                return False, "reused"
+            use_offline = (get_setting("allow_offline_accept", "0") or "").lower() in ("1", "true", "yes")
+            if not use_offline:
+                conn.execute(
+                    "UPDATE orders SET verify_state = 'claim_pending' WHERE id = ?", (order_id,)
+                )
+                conn.commit()
+                return False, "claim_failed"
+            # allowed offline: grant locally, mark for background sync
+            conn.execute(
+                "UPDATE orders SET global_sync = 'pending' WHERE id = ?", (order_id,)
+            )
+
+    # 2) Grant access (invite link + accepted status) — mirrors owner accept.
+    already_joined = await is_user_in_chat(context.bot, paper["channel_id"], user_id, use_cache=False)
+    invite_url = ""
+    if not already_joined:
+        try:
+            inv = await context.bot.create_chat_invite_link(
+                chat_id=paper["channel_id"],
+                creates_join_request=True,
+                expire_date=datetime.now(timezone.utc) + timedelta(days=7),
+                name=f"VIP Order #{order_id} - ID {user_id}",
+            )
+            invite_url = inv.invite_link
+        except TelegramError:
+            return False, "invite_error"
+
+    conn.execute(
+        "UPDATE orders SET status = 'accepted', invite_link = ?, verify_state = ? WHERE id = ?",
+        (invite_url, verify_state, order_id),
+    )
+    conn.commit()
+    eng.mark_db_dirty()
+    return True, invite_url
 
 
 # ── SELF-HEALING ORDER RECOVERY FROM LOG MESSAGE CAPTION ──
@@ -1378,29 +1536,21 @@ async def order_decision_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     if action == "accept":
         conn.execute("DELETE FROM leave_warns WHERE user_id = ? AND channel_id = ?", (order["user_id"], order["channel_id"]))
-        already_joined = await is_user_in_chat(context.bot, order["channel_id"], order["user_id"], use_cache=False)
-        invite_url = ""
-        if not already_joined:
-            try:
-                inv = await context.bot.create_chat_invite_link(
-                    chat_id=order["channel_id"],
-                    creates_join_request=True,
-                    expire_date=datetime.now(timezone.utc) + timedelta(days=7),
-                    name=f"VIP Order #{order_id} - ID {order['user_id']}",
-                )
-                invite_url = inv.invite_link
-            except TelegramError as e:
-                await safe_answer(query, "❌ Invite link error!", show_alert=True)
-                await query.message.reply_text(
-                    f"⚠️ <b>Invite Link Error:</b> <code>{clean(str(e))}</code>\n"
-                    f"👉 Make sure Bot is <b>Admin</b> in the Secret Group channel with <b>Invite Users via Link</b> permission ON!",
-                    parse_mode=ParseMode.HTML,
-                )
-                return
-
-        conn.execute("UPDATE orders SET status = 'accepted', invite_link = ? WHERE id = ?", (invite_url, order_id))
-        conn.commit()
-        eng.mark_db_dirty()
+        # Global claim + grant (mirrors auto-verify; used_utrs PK arbitrates web↔bot).
+        granted, reason = await claim_and_grant(context, order, order_id, verify_state="manual")
+        if not granted:
+            conn.execute("DELETE FROM leave_warns WHERE user_id = ? AND channel_id = ?", (order["user_id"], order["channel_id"]))
+            if reason == "reused":
+                await safe_answer(query, "🚫 UTR already globally used (web/bot) — cannot accept.", show_alert=True)
+            elif reason == "claim_failed":
+                await safe_answer(query, "⚠️ Global claim unavailable (web sync down). Enable 'allow offline accept' or retry.", show_alert=True)
+            elif reason == "invite_error":
+                await safe_answer(query, "❌ Invite link error! (Bot admin + invite permission?)", show_alert=True)
+            else:
+                await safe_answer(query, f"❌ Cannot accept: {reason}", show_alert=True)
+            return
+        invite_url = reason  # claim_and_grant returns the invite link as reason on success
+        already_joined = not invite_url
         await safe_answer(query, "✅ Approved & Auto-Join Link Sent!")
 
         base_txt = query.message.caption or query.message.text or ""
@@ -1506,6 +1656,10 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(proofs_lbl, callback_data="adm_toggle_proofs"),
             InlineKeyboardButton(fomo_lbl, callback_data="adm_toggle_fomo"),
+        ],
+        [
+            InlineKeyboardButton("⚙️ Auto-Verify: " + ("ON ✅" if get_setting("auto_verify", "1") in ("1","true","yes") else "OFF ❌"), callback_data="adm_toggle_auto"),
+            InlineKeyboardButton("🌐 Web Sync Test", callback_data="adm_web_test"),
         ],
         [InlineKeyboardButton("⏳ View Pending Orders (/pending)", callback_data="adm_show_pending")],
         [
@@ -1673,6 +1827,32 @@ async def admin_router_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             show_alert=True,
         )
         await ui_render(update, admin_home_text(), reply_markup=admin_menu_kb())
+
+    elif data == "adm_toggle_auto":
+        new_val = "0" if get_setting("auto_verify", "1") in ("1", "true", "yes") else "1"
+        set_setting("auto_verify", new_val)
+        await safe_answer(
+            query,
+            "🤖 Auto-Verify is now ON — UTRs auto-checked via web relay (BharatPe)" if new_val == "1" else "🤖 Auto-Verify is now OFF — owner checks every order",
+            show_alert=True,
+        )
+        await ui_render(update, admin_home_text(), reply_markup=admin_menu_kb())
+
+    elif data == "adm_web_test":
+        if not web.is_configured():
+            await safe_answer(query, "⚠️ Web sync not configured — set BHARATPE_RELAY_URL + WEB_API_BASE_URL + RELAY_SECRET/WEB_API_KEY in Render env.", show_alert=True)
+        else:
+            await safe_answer(query, "🔄 Testing web connection...", show_alert=False)
+            vres = await web.verify_utr_via_relay("000000000000", 199, int(datetime.now(timezone.utc).timestamp() * 1000))
+            if vres.get("verified"):
+                msg_txt = "🌐 Web sync OK — relay reachable (no pending real UTR matched, expected)."
+            elif vres.get("reason") in ("relay_token_expired",):
+                msg_txt = "🌐 Relay reachable, but BharatPe token expired — update token in web admin."
+            elif vres.get("reason") == "no_settled_match":
+                msg_txt = "🌐 Web sync OK — relay SUCCESS, no settled match for a fake UTR (expected)."
+            else:
+                msg_txt = f"🌐 Web sync degraded: {vres.get('reason')} — check relay/secret in Render env."
+            await ui_render(update, msg_txt, reply_markup=admin_menu_kb())
 
     elif data == "adm_edit_fomo_nums":
         context.user_data.clear()
@@ -2194,6 +2374,39 @@ async def quick_claim_paper_cb(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
 
+async def backfill_utrs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only: lock all accepted bot orders' 12-digit UTRs into the GLOBAL
+    used_utrs (web↔bot anti-replay). Run once after deploying web sync.
+    Duplicates are silently skipped; NO-UTR / pending / rejected are ignored."""
+    if update.effective_user.id != OWNER_ID:
+        await update.effective_message.reply_text("Unauthorized.")
+        return
+    if not web.is_configured():
+        await update.effective_message.reply_text("⚠️ Web sync not configured — set env vars first.")
+        return
+    msg = await update.effective_message.reply_text("⏳ Backfilling accepted UTRs into global lock...")
+    conn = eng.get_db()
+    rows = conn.execute(
+        "SELECT id, user_id, amount, utr FROM orders WHERE status='accepted' AND utr GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' ORDER BY id"
+    ).fetchall()
+    done, dup, fail = 0, 0, 0
+    for r in rows:
+        ok, err, _ = await web.claim_global_utr(str(r["utr"]), int(r["amount"]), int(r["user_id"]), None, f"BACKFILL-{r['id']}")
+        if ok:
+            done += 1
+        elif err == "duplicate_utr":
+            dup += 1
+        else:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await msg.edit_text(
+        f"✅ Backfill complete.\n"
+        f"🆕 Locked: {done}\n"
+        f"♻️ Already used (skipped): {dup}\n"
+        f"❌ Failed: {fail}"
+    )
+
+
 async def manual_restore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user or update.effective_user.id != OWNER_ID:
         return
@@ -2217,7 +2430,31 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     logger.error("Unhandled exception:", exc_info=context.error)
 
 
+async def sync_web_price_task(app) -> None:
+    """Every 10 min (if configured + enabled), refresh web price cache so bot
+    pricing follows the web's secret_group_price."""
+    while True:
+        try:
+            if web.is_configured() and get_setting("sync_price_from_web", "0") in ("1", "true", "yes"):
+                st = await web.fetch_app_settings()
+                if st.get("ok") and st.get("price"):
+                    eng.get_db().execute(
+                        "INSERT INTO settings (key, value) VALUES ('web_price_cache', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (str(int(st["price"])),),
+                    )
+                    eng.get_db().commit()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("web price sync error: %s", type(e).__name__)
+        await asyncio.sleep(600)
+
+
 async def post_init_hook(application: Application) -> None:
+    asyncio.create_task(sync_web_price_task(application))
+    try:
+        await application.bot.delete_webhook(drop_pending_updates=True)
+    except Exception:
+        pass
     await application.bot.delete_webhook(drop_pending_updates=False)
     await auto_restore_from_log_channel(application.bot)
     if application.job_queue:
@@ -2251,6 +2488,7 @@ def main() -> None:
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("pending", pending_orders_cmd))
     app.add_handler(CommandHandler("restore", manual_restore_cmd))
+    app.add_handler(CommandHandler("backfill_utrs", backfill_utrs_cmd))
     app.add_handler(CommandHandler("cancel", start_cmd))
 
     app.add_handler(ChatJoinRequestHandler(handle_secret_join_request))

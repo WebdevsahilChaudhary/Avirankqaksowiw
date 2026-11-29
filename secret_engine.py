@@ -187,6 +187,20 @@ def get_fomo_data() -> tuple[str, int, int]:
     return banner, total_joined, seats_left
 
 
+
+# Migration-safe columns for existing DBs (bot↔web sync) — idempotent.
+def _ensure_bot_sync_columns(conn) -> None:
+    for col, ddl in (
+        ("verify_state", "TEXT DEFAULT ''"),
+        ("global_sync", "TEXT DEFAULT ''"),
+        ("coupon_code", "TEXT DEFAULT ''"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
+        except Exception:
+            pass  # already exists
+    conn.commit()
+
 def init_db() -> None:
     conn = get_db()
     conn.executescript(
@@ -237,6 +251,9 @@ def init_db() -> None:
             qr_label TEXT DEFAULT 'Default QR',
             status TEXT DEFAULT 'pending',
             invite_link TEXT,
+            verify_state TEXT DEFAULT '',
+            global_sync TEXT DEFAULT '',
+            coupon_code TEXT DEFAULT '',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS paper_strikes (
@@ -305,6 +322,10 @@ def init_db() -> None:
     conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('fomo_enabled', '1')")
     conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('fomo_base_joined', '142')")
     conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('fomo_seats_cap', '160')")
+    conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_verify', '1')")
+    conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('web_vip_paper_id', '')")
+    conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('sync_price_from_web', '0')")
+    conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('allow_offline_accept', '0')")
 
     seeded = conn.execute("SELECT value FROM settings WHERE key = 'fj_seeded'").fetchone()
     if not seeded:
@@ -313,16 +334,36 @@ def init_db() -> None:
             (DEFAULT_FORCE_JOIN_HANDLE, "Avirankora Official", BRAND_URL),
         )
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('fj_seeded', '1')")
+    _ensure_bot_sync_columns(conn)
     conn.commit()
     reload_memory_caches()
 
 
+# ── BOT↔WEB SYNC (optional import set by bot.py; None keeps manual mode) ──
+_web_sync = None
+
+def set_web_sync(module) -> None:
+    global _web_sync
+    _web_sync = module
+
+
+def get_web_sync():
+    return _web_sync
+
+
 # ── DISCOUNT & AUTO CROSS-SELL ENGINE ──
 def calculate_student_price(user_id: int, paper: sqlite3.Row) -> tuple[int, int, str]:
+    conn = get_db()
     base_price = int(paper["price"])
+    # Web price sync (opt-in): if enabled and a cached web price exists, the
+    # displayed/charged price follows the web's secret_group_price.
+    if (conn.execute("SELECT value FROM settings WHERE key='sync_price_from_web'").fetchone() or [None])[0] in ("1","true","yes"):
+        cached = conn.execute("SELECT value FROM settings WHERE key='web_price_cache'").fetchone()
+        if cached and cached[0].isdigit():
+            base_price = int(cached[0])
     best_price = base_price
     reason = ""
-    conn = get_db()
+
 
     cross_rules = conn.execute(
         """
