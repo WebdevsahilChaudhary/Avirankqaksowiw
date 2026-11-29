@@ -118,6 +118,10 @@ QRs, coupons, proofs, texts). Fixed with a **config mirror to the web**:
   `/api/bot/settings`.
 - Operational tables (orders/users/strikes) stay local + the log-channel `.db`
   backup remains as a second safety net.
+- **Required migration**: run `supabase/patch-settings-rls-v2.sql` (web repo) in
+  the Supabase SQL editor — it keeps `telegram_bot_config_*` hidden from the
+  anon/authenticated RLS policy (without it, coupon codes + force-join invite
+  URLs in the snapshot are publicly readable via the anon REST API).
 
 ## Notes / anti-fraud guarantees
 
