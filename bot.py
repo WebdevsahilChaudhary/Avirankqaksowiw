@@ -11,7 +11,7 @@ import warnings
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from datetime import datetime, timedelta, timezone
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.constants import ParseMode, ChatMemberStatus
 from telegram.error import Forbidden, BadRequest, Conflict, RetryAfter, TelegramError
 from telegram.warnings import PTBUserWarning
@@ -39,6 +39,16 @@ OWNER_ID = int(os.environ.get("OWNER_ID", "6681497425"))
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "@Monsterlevi")
 BRAND_NAME = eng.BRAND_NAME
 BRAND_URL = eng.BRAND_URL
+
+# Web platform (money authority). The bot opens the site checkout as a Telegram
+# Mini App (web_app button) and the web deep-links back to the bot with
+# t.me/<bot>?start=vip_<token> for claiming. Vercel primary host.
+WEB_SITE_URL = os.environ.get("WEB_SITE_URL", "https://avirankora-study.vercel.app").rstrip("/").strip()
+
+
+def pay_page_url() -> str:
+    """Checkout page used as the Telegram Mini App / browser payment link."""
+    return f"{WEB_SITE_URL}/secret-entry?utm_source=telegram"
 
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -112,6 +122,20 @@ def is_proofs_enabled() -> bool:
 
 def is_fomo_enabled() -> bool:
     return get_setting("fomo_enabled", "1") == "1"
+
+
+def is_auto_verify() -> bool:
+    """Payments auto-verified via web relay (AUTO), or owner-approved (MANUAL)."""
+    return get_setting("auto_verify", "1") in ("1", "true", "yes")
+
+
+def style_btn(text: str, style: str, **kwargs) -> InlineKeyboardButton:
+    """Inline button with Telegram Bot API 8.2+ `style` (success=green).
+    Works on url/web_app/callback buttons; older PTB simply drops the style."""
+    try:
+        return InlineKeyboardButton(text, style=style, **kwargs)
+    except TypeError:
+        return InlineKeyboardButton(text, **kwargs)
 
 
 def get_log_channel_id() -> int | None:
@@ -690,15 +714,15 @@ async def check_access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 # ── DYNAMIC MAIN MENU ──
 def main_menu_kb() -> InlineKeyboardMarkup:
     _, _, seats_left = eng.get_fomo_data()
-    join_lbl = f"🔥 JOIN SECRET GROUP ({seats_left} Seats Left!)" if is_fomo_enabled() else "🔥 JOIN SECRET GROUP NOW"
+    seats_tag = f"  ({seats_left} Seats Left)" if is_fomo_enabled() else ""
     rows = [
-        [InlineKeyboardButton(join_lbl, callback_data="menu_browse")],
+        [style_btn(f"🟢 JOIN SECRET GROUP{seats_tag}", "success", callback_data="menu_browse")],
     ]
     if is_proofs_enabled():
-        rows.append([InlineKeyboardButton("🏆 Last Year 90%+ Proofs & Reviews", callback_data="menu_proofs:0")])
+        rows.append([InlineKeyboardButton("🏆 90%+ Proofs & Reviews", callback_data="menu_proofs:0")])
     rows.append([
-        InlineKeyboardButton("📦 My VIP Entry Status", callback_data="menu_orders"),
-        InlineKeyboardButton("💬 24/7 Support", callback_data="menu_support"),
+        InlineKeyboardButton("📦 My VIP Status", callback_data="menu_orders"),
+        InlineKeyboardButton("💬 Support", callback_data="menu_support"),
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -1129,19 +1153,20 @@ async def render_paper_view(
         .replace("{fomo_banner}", fomo_banner)
     )
 
-    pay_btn_lbl = f"⚡ Pay ₹{final_price} & Join ({seats_left} Seats Left!)" if is_fomo_enabled() else f"⚡ Pay ₹{final_price} & Join Secret Group"
+    seats_tag = f"  ({seats_left} Seats Left!)" if is_fomo_enabled() else ""
+    pay_btn_lbl = f"🟢 PAY NOW — ₹{final_price}{seats_tag}"
     rows = [
-        [InlineKeyboardButton(pay_btn_lbl, callback_data=f"pay_paper:{paper['id']}")],
+        [style_btn(pay_btn_lbl, "success", callback_data=f"pay_paper:{paper['id']}")],
     ]
     sub_row = []
     if is_proofs_enabled():
-        sub_row.append(InlineKeyboardButton("🏆 90%+ Proofs", callback_data="menu_proofs:0"))
+        sub_row.append(InlineKeyboardButton("🏆 Proofs", callback_data="menu_proofs:0"))
     sub_row.append(InlineKeyboardButton("🎟️ Promo Code", callback_data=f"apply_code:{paper['id']}"))
     rows.append(sub_row)
 
     if preview_fid:
         rows.append([InlineKeyboardButton("👁️ View Sample / Demo", callback_data=f"preview_paper:{paper['id']}")])
-    rows.append([InlineKeyboardButton(back_label, callback_data=back_cb)])
+    rows.append([InlineKeyboardButton("⬅️ Cancel", callback_data=back_cb)])
     kb = InlineKeyboardMarkup(rows)
 
     if preview_fid and preview_type == "photo":
@@ -1280,6 +1305,9 @@ async def show_user_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 # ── PAY NOW & PROOF SUBMISSION ──
 async def pay_paper_start_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """PAY NOW: show payment options — Telegram Mini App (web checkout) primary,
+    browser link + QR screenshot as fallbacks. In MANUAL mode the QR proof flow
+    is shown first so the owner's approval gate stays reachable."""
     query = update.callback_query
     context.user_data.clear()
     if not await check_access_gate(update, context):
@@ -1302,30 +1330,29 @@ async def pay_paper_start_cb(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await render_paper_view(update, context, paper, single_paper_mode=(active_count == 1))
         return
 
-    qr_file_id, qr_label, qr_pool_id = pick_next_qr(paper)
-    if not qr_file_id:
-        await safe_answer(query, "QR code set nahi hai! Contact Owner.", show_alert=True)
-        return
-
     final_price, base_price, disc_reason = eng.calculate_student_price(user_id, paper)
     _, _, seats_left = eng.get_fomo_data()
-    await safe_answer(query, f"⚡ Scan QR & Pay ₹{final_price}!")
-    context.user_data["mode"] = "AWAIT_PROOF"
-    context.user_data["proof_paper_id"] = paper_id
-    context.user_data["proof_amount"] = final_price
-    context.user_data["proof_qr_label"] = qr_label
-    context.user_data["proof_qr_pool_id"] = qr_pool_id
+    await safe_answer(query, "💳 Payment method choose karein!")
 
     disc_line = f"🎁 <b>Discount Applied:</b> {clean(disc_reason)} (<s>₹{base_price}</s> → <b>₹{final_price}</b>)\n\n" if final_price < base_price else ""
-    tpl = eng.get_custom_text("payment_caption")
-    caption = (
+    tpl = eng.get_custom_text("pay_options_text")
+    text = (
         tpl.replace("{final_price}", str(final_price))
         .replace("{plan_name}", clean(paper["name"]))
         .replace("{disc_line}", disc_line)
         .replace("{seats_left}", str(seats_left))
     )
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back / Cancel", callback_data=f"view_paper:{paper_id}")]])
-    await ui_render(update, caption, reply_markup=kb, photo=qr_file_id)
+
+    manual = not (is_auto_verify() and web.is_configured())
+    rows = []
+    if manual:
+        rows.append([style_btn(f"📸 Scan QR & Pay ₹{final_price}", "success", callback_data=f"pay_qr:{paper['id']}")])
+    else:
+        rows.append([style_btn("🟢 Pay Now — Open Mini App", "success", web_app=WebAppInfo(url=pay_page_url()))])
+        rows.append([style_btn("🌐 Open Payment Page in Browser", "primary", url=pay_page_url())])
+        rows.append([InlineKeyboardButton("📸 QR Payment (Manual Fallback)", callback_data=f"pay_qr:{paper['id']}")])
+    rows.append([InlineKeyboardButton("⬅️ Cancel", callback_data=f"view_paper:{paper_id}")])
+    await ui_render(update, text, reply_markup=InlineKeyboardMarkup(rows))
 
 
 def build_owner_order_kb(order_id: int, user_id: int, username: str | None) -> InlineKeyboardMarkup:
@@ -1494,6 +1521,54 @@ async def create_and_dispatch_order(
         context.bot, log_cid, photo_id, log_caption, build_owner_order_kb(order_id, user.id, user.username), order_id
     )
     context.user_data.clear()
+
+
+async def pay_qr_start_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """QR screenshot (manual fallback) flow — used when auto-verify is OFF or
+    the buyer prefers scanning a QR instead of the web mini app."""
+    query = update.callback_query
+    context.user_data.clear()
+    if not await check_access_gate(update, context):
+        return
+
+    paper_id = int(query.data.split(":")[1])
+    user_id = query.from_user.id
+    conn = eng.get_db()
+    paper = conn.execute("SELECT * FROM papers WHERE id = ? AND active = 1", (paper_id,)).fetchone()
+    active_count = conn.execute("SELECT COUNT(*) FROM papers WHERE active = 1").fetchone()[0]
+
+    if not paper:
+        await safe_answer(query, "Yeh batch ab available nahi hai!", show_alert=True)
+        return
+    warns, is_banned = get_leave_status(user_id, paper["channel_id"])
+    if is_banned or warns >= 3 or await is_user_in_chat(context.bot, paper["channel_id"], user_id) or get_strikes(user_id, paper_id) >= 3:
+        await render_paper_view(update, context, paper, single_paper_mode=(active_count == 1))
+        return
+
+    qr_file_id, qr_label, qr_pool_id = pick_next_qr(paper)
+    if not qr_file_id:
+        await safe_answer(query, "QR code set nahi hai! Contact Owner.", show_alert=True)
+        return
+
+    final_price, base_price, disc_reason = eng.calculate_student_price(user_id, paper)
+    _, _, seats_left = eng.get_fomo_data()
+    await safe_answer(query, f"⚡ Scan QR & Pay ₹{final_price}!")
+    context.user_data["mode"] = "AWAIT_PROOF"
+    context.user_data["proof_paper_id"] = paper_id
+    context.user_data["proof_amount"] = final_price
+    context.user_data["proof_qr_label"] = qr_label
+    context.user_data["proof_qr_pool_id"] = qr_pool_id
+
+    disc_line = f"🎁 <b>Discount Applied:</b> {clean(disc_reason)} (<s>₹{base_price}</s> → <b>₹{final_price}</b>)\n\n" if final_price < base_price else ""
+    tpl = eng.get_custom_text("payment_caption")
+    caption = (
+        tpl.replace("{final_price}", str(final_price))
+        .replace("{plan_name}", clean(paper["name"]))
+        .replace("{disc_line}", disc_line)
+        .replace("{seats_left}", str(seats_left))
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back / Cancel", callback_data=f"view_paper:{paper_id}")]])
+    await ui_render(update, caption, reply_markup=kb, photo=qr_file_id)
 
 
 # ── SHARED: GLOBAL UTR CLAIM + GROUP ACCESS ──
@@ -1797,42 +1872,41 @@ async def pending_orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ── ADMIN PANEL ──
 def admin_menu_kb() -> InlineKeyboardMarkup:
     maint_lbl = "🔴 Maintenance: ON" if is_maintenance_mode() else "🟢 Maintenance: OFF"
-    ocr_lbl = "🤖 AI OCR: ON ✅" if is_ocr_strict() else "🤖 AI OCR: OFF ❌"
-    proofs_lbl = "🏆 Proofs Btn: ON ✅" if is_proofs_enabled() else "🏆 Proofs Btn: OFF ❌"
-    fomo_lbl = "🔥 FOMO Mode: ON ✅" if is_fomo_enabled() else "🔥 FOMO Mode: OFF ❌"
+    auto_lbl = "⚙️ Payments: AUTO ✅" if is_auto_verify() else "⚙️ Payments: MANUAL ❌"
+    proofs_lbl = "🏆 Proofs: ON ✅" if is_proofs_enabled() else "🏆 Proofs: OFF ❌"
+    fomo_lbl = "🔥 FOMO: ON ✅" if is_fomo_enabled() else "🔥 FOMO: OFF ❌"
     return InlineKeyboardMarkup([
         [
+            InlineKeyboardButton("✏️ Edit Bot Messages", callback_data="adm_texts_menu"),
+            InlineKeyboardButton("🎁 Discounts & Coupons", callback_data="adm_disc_menu"),
+        ],
+        [
             InlineKeyboardButton(maint_lbl, callback_data="adm_toggle_maint"),
-            InlineKeyboardButton(ocr_lbl, callback_data="adm_toggle_ocr"),
+            InlineKeyboardButton(auto_lbl, callback_data="adm_toggle_auto"),
         ],
         [
             InlineKeyboardButton(proofs_lbl, callback_data="adm_toggle_proofs"),
             InlineKeyboardButton(fomo_lbl, callback_data="adm_toggle_fomo"),
         ],
         [
-            InlineKeyboardButton("⚙️ Auto-Verify: " + ("ON ✅" if get_setting("auto_verify", "1") in ("1","true","yes") else "OFF ❌"), callback_data="adm_toggle_auto"),
-            InlineKeyboardButton("🌐 Web Sync Test", callback_data="adm_web_test"),
+            InlineKeyboardButton("📡 Set Log Channel", callback_data="adm_set_log"),
+            InlineKeyboardButton("📣 Broadcast to All", callback_data="adm_broadcast"),
         ],
-        [InlineKeyboardButton("⏳ View Pending Orders (/pending)", callback_data="adm_show_pending")],
+        [
+            InlineKeyboardButton("🌐 Web Sync Test", callback_data="adm_web_test"),
+            InlineKeyboardButton("⏳ Fallback: Approve Orders", callback_data="adm_show_pending"),
+        ],
         [
             InlineKeyboardButton("➕ Add Secret Batch", callback_data="adm_add_paper"),
             InlineKeyboardButton("📋 Manage Batches", callback_data="adm_list_papers"),
         ],
         [
-            InlineKeyboardButton("🏆 Add/Manage Proofs", callback_data="adm_proofs_menu"),
-            InlineKeyboardButton("✏️ Edit Bot Texts/Msgs", callback_data="adm_texts_menu"),
-        ],
-        [
-            InlineKeyboardButton("🎁 Discounts & Coupons", callback_data="adm_disc_menu"),
+            InlineKeyboardButton("🏆 Manage Proofs", callback_data="adm_proofs_menu"),
             InlineKeyboardButton("🔄 Multi-QR Pool", callback_data="adm_qr_pool"),
         ],
         [
-            InlineKeyboardButton("📡 Set Log Channel", callback_data="adm_set_log"),
             InlineKeyboardButton("📢 Force-Join Manager", callback_data="adm_fj_menu"),
-        ],
-        [
             InlineKeyboardButton("📊 Live Store Stats", callback_data="adm_stats"),
-            InlineKeyboardButton("📣 Broadcast to All", callback_data="adm_broadcast"),
         ],
         [
             InlineKeyboardButton("🖼️ Fallback QR", callback_data="adm_set_qr"),
@@ -1896,6 +1970,8 @@ async def render_texts_admin_menu(update: Update) -> None:
         [InlineKeyboardButton("✏️ Edit Secret Group Details Text", callback_data="adm_edit_txt:group_details_text")],
         [InlineKeyboardButton("✏️ Edit Payment QR Caption", callback_data="adm_edit_txt:payment_caption")],
         [InlineKeyboardButton("✏️ Edit Support Message", callback_data="adm_edit_txt:support_text")],
+        [InlineKeyboardButton("✏️ Edit Payment Options Text", callback_data="adm_edit_txt:pay_options_text")],
+        [InlineKeyboardButton("✏️ Edit QR Payment Caption", callback_data="adm_edit_txt:payment_caption")],
         [InlineKeyboardButton("🔥 Set FOMO Joined & Seat Numbers", callback_data="adm_edit_fomo_nums")],
         [InlineKeyboardButton("🔄 Reset All Texts to Default", callback_data="adm_reset_txts")],
         [InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm_home")],
@@ -1985,7 +2061,7 @@ async def admin_router_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         set_setting("auto_verify", new_val)
         await safe_answer(
             query,
-            "🤖 Auto-Verify is now ON — UTRs auto-checked via web relay (BharatPe)" if new_val == "1" else "🤖 Auto-Verify is now OFF — owner checks every order",
+            "⚙️ Payments: AUTO mode ON — UTRs auto-checked via web (BharatPe)" if new_val == "1" else "⚙️ Payments: MANUAL mode ON — owner approval (fallback) active",
             show_alert=True,
         )
         await ui_render(update, admin_home_text(), reply_markup=admin_menu_kb())
@@ -2654,6 +2730,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(apply_code_start_cb, pattern=r"^apply_code:\d+$"))
     app.add_handler(CallbackQueryHandler(preview_paper_cb, pattern=r"^preview_paper:\d+$"))
     app.add_handler(CallbackQueryHandler(pay_paper_start_cb, pattern=r"^pay_paper:\d+$"))
+    app.add_handler(CallbackQueryHandler(pay_qr_start_cb, pattern=r"^pay_qr:\d+$"))
     app.add_handler(CallbackQueryHandler(order_decision_cb, pattern=r"^order_act:(accept|reject):\d+$"))
     app.add_handler(CallbackQueryHandler(admin_router_cb, pattern=r"^adm_"))
 

@@ -59,6 +59,16 @@ DEFAULT_TEXTS = {
         "2️⃣ Payment hote hi <b>seedha yahan Payment Screenshot (Photo) bhej do!</b> 📸\n\n"
         "🔒 <i>Verify hote hi bot aapko Secret Group ka <b>Personal Approval Link</b> dega aur aapki ID ko <b>Automatically Approve</b> kar dega!</i>"
     ),
+    "pay_options_text": (
+        "💳 <b>Pay ₹{final_price} for {plan_name}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "{disc_line}"
+        "⏳ <b>HURRY UP!</b> Is price par sirf <b>{seats_left} seats</b> bachi hain!\n\n"
+        "1️⃣ Neeche <b>Pay Now</b> dabao — payment page bot ke andar khulega.\n"
+        "2️⃣ Payment complete karo — page par <b>Claim Access</b> button milega.\n"
+        "3️⃣ Claim dabate hi aapki ID automatically approve ho jayegi! 🚀\n\n"
+        "🔒 <i>Payment verify hote hi bot aapko Secret Group ka <b>Personal Approval Link</b> dega aur aapki ID ko <b>Automatically Approve</b> kar dega!</i>"
+    ),
     "support_text": (
         "💬 <b>24/7 VIP Support & Help Center</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━\n"
