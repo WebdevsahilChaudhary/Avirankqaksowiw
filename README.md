@@ -86,6 +86,19 @@ user ──▶ bot.py (Telegram) ──▶ web_sync.py ──▶ Vercel /api/bha
 
 ---
 
+## Delivery guarantees (never a silent claim)
+
+- Every `/start vip_<token>` path replies: success invite, already-member
+  confirmation, invite-generation failure recovery, or a crash fallback that
+  points to **My VIP Status** — no more dead-ends.
+- Every minted invite link is persisted on the order, and **My VIP Status**
+  regenerates + proactively re-sends a missing link for approved orders.
+- Coloured buttons (Bot API 8.2 `style`): green = safe/positive actions
+  (Join Secret Group, Pay Now, Request to Join, Open group, Verify), blue =
+  neutral navigation.
+
+---
+
 ## Notes / anti-fraud guarantees
 
 - Global UTR lock: `used_utrs.utr` PK; `bot_mark_verified`, `bot_redeem_claim` are
