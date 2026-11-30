@@ -47,8 +47,10 @@ WEB_SITE_URL = os.environ.get("WEB_SITE_URL", "https://avirankora-study.vercel.a
 
 
 def pay_page_url() -> str:
-    """Checkout page used as the Telegram Mini App / browser payment link."""
-    return f"{WEB_SITE_URL}/secret-entry?utm_source=telegram"
+    """Telegram Mini App / browser payment link. Opens the DIRECT checkout page
+    which creates the VIP order immediately and shows the QR pay page — no
+    landing step (web /miniapp/checkout -> /api/miniapp/order -> /pay/<id>)."""
+    return f"{WEB_SITE_URL}/miniapp/checkout?utm_source=telegram"
 
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
