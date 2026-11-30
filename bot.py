@@ -2015,6 +2015,10 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton("⏳ Fallback: Approve Orders", callback_data="adm_show_pending"),
         ],
         [
+            InlineKeyboardButton("🎟️ Mint Manual Claim Link", callback_data="adm_mint_claim"),
+            InlineKeyboardButton("📡 Set Log Channel", callback_data="adm_set_log"),
+        ],
+        [
             InlineKeyboardButton("➕ Add Secret Batch", callback_data="adm_add_paper"),
             InlineKeyboardButton("📋 Manage Batches", callback_data="adm_list_papers"),
         ],
@@ -2389,6 +2393,19 @@ async def admin_router_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data["mode"] = "SET_GLOBAL_QR"
         await ui_render(update, "🖼️ Send Fallback UPI QR Photo:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="adm_home")]]))
 
+    elif data == "adm_mint_claim":
+        context.user_data.clear()
+        context.user_data["mode"] = "MINT_CLAIM"
+        await safe_answer(query)
+        await ui_render(
+            update,
+            "🎟️ <b>Mint Manual Claim Link</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "User ka Telegram ID bhejo. Amount alag karna ho toh: <code>user_id | amount</code>\n\n"
+            "Example: <code>6681497425 | 199</code>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="adm_home")]]),
+        )
+
     elif data == "adm_set_log":
         context.user_data["mode"] = "SET_LOG_CHANNEL"
         await ui_render(update, "📡 Send Log Channel ID (<code>-100...</code>) or forward a message from it:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="adm_home")]]))
@@ -2637,6 +2654,33 @@ async def unified_message_router(update: Update, context: ContextTypes.DEFAULT_T
                 await msg.reply_text("✅ Global QR Updated!", reply_markup=admin_menu_kb())
                 return
 
+            if mode == "MINT_CLAIM":
+                raw = (msg.text or "").strip()
+                parts = [p.strip() for p in raw.split("|")]
+                uid_part = parts[0]
+                amt_part = parts[1] if len(parts) > 1 else ""
+                if not uid_part.lstrip("-").isdigit():
+                    await msg.reply_text("⚠️ Pehla part Telegram user ID hona chahiye (e.g. <code>6681497425</code>)", parse_mode=ParseMode.HTML)
+                    return
+                uid = int(uid_part)
+                amt = int(amt_part) if amt_part.isdigit() else None
+                context.user_data.clear()
+                if not web.is_configured():
+                    await msg.reply_text("⚠️ Web sync configured nahi hai — env check karo.")
+                    return
+                res = await web.create_manual_claim(uid, amt)
+                if not res.get("ok") or not res.get("claim_token"):
+                    await msg.reply_text(f"⚠️ Mint fail: {clean(str(res.get('error') or 'unknown'))}", parse_mode=ParseMode.HTML)
+                    await ui_render(update, admin_home_text(), reply_markup=admin_menu_kb())
+                    return
+                url = str(res.get("start_url") or "")
+                await msg.reply_text(
+                    f"🎟️ <b>Manual Claim Link Ready!</b>\n👤 User: <code>{uid}</code>\n💰 ₹{res.get('amount_paid') if res.get('amount_paid') else 'Default'}\n\n<code>{clean(url) if url else 'start_url missing'}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                await ui_render(update, admin_home_text(), reply_markup=admin_menu_kb())
+                return
+
             if mode == "SET_LOG_CHANNEL":
                 cid = str(msg.forward_origin.chat.id) if getattr(msg, "forward_origin", None) and getattr(msg.forward_origin, "chat", None) else (msg.text or "").strip()
                 set_setting("log_channel_id", cid)
@@ -2766,6 +2810,48 @@ async def manual_restore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await tg_file.download_to_drive(custom_path=eng.DB_FILE)
     eng.init_db()
     await msg.reply_text("✅ <b>Database Successfully Restored!</b>", parse_mode=ParseMode.HTML)
+
+
+async def mint_claim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only: mint a MANUAL claim link for a buyer who paid but couldn't
+    complete the claim (network/device issue). Shares a t.me/<bot>?start=vip_...
+    link the user taps — normal redeem -> invite -> auto-approve runs.
+    Does NOT modify any existing payment row (web inserts one new row)."""
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    msg = update.effective_message
+    args = context.args
+    if not args or not args[0].lstrip("-").isdigit():
+        await msg.reply_text(
+            "🎟️ <b>Manual Claim Mint</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Usage: <code>/mint &lt;telegram_user_id&gt; [amount]</code>\n"
+            "Example: <code>/mint 6681497425</code>  ya  <code>/mint 6681497425 199</code>\n\n"
+            "<i>Sirf un users ke liye jinhone pay kiya tha par claim complete nahi ho paya.</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    user_id = int(args[0])
+    amount = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+    if not web.is_configured():
+        await msg.reply_text("⚠️ Web sync configured nahi hai — WEB_API_BASE_URL/WEB_API_KEY env check karo.")
+        return
+    await msg.reply_text("⏳ Manual claim token ban raha hai...")
+    res = await web.create_manual_claim(user_id, amount)
+    if not res.get("ok") or not res.get("claim_token"):
+        await msg.reply_text(f"⚠️ Manual claim mint fail hua: {clean(str(res.get('error') or 'unknown'))}")
+        return
+    url = str(res.get("start_url") or "")
+    paid = res.get("amount_paid")
+    await msg.reply_text(
+        f"🎟️ <b>Manual Claim Link Ready!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>User:</b> <code>{user_id}</code>\n"
+        f"💰 <b>Amount:</b> ₹{paid if paid else 'Default'}\n\n"
+        f"👇 Yeh link user ko bhejo — tap karte hi /start send hoga, invite link milega aur join request auto-approve ho jayegi:\n\n"
+        f"<code>{clean(url) if url else 'start_url missing'}</code>",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2915,6 +3001,7 @@ def main() -> None:
     app.add_handler(CommandHandler("pending", pending_orders_cmd))
     app.add_handler(CommandHandler("restore", manual_restore_cmd))
     app.add_handler(CommandHandler("backfill_utrs", backfill_utrs_cmd))
+    app.add_handler(CommandHandler("mint", mint_claim_cmd))
     app.add_handler(CommandHandler("cancel", start_cmd))
 
     app.add_handler(ChatJoinRequestHandler(handle_secret_join_request))

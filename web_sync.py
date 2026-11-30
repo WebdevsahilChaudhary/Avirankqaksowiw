@@ -335,6 +335,28 @@ async def fetch_config() -> dict:
         return {"ok": False, "error": "fetch_error"}
 
 
+async def create_manual_claim(telegram_user_id: int, amount: int | None = None) -> dict:
+    """Owner-assisted MANUAL claim token (troubleshooting). Mints ONE new
+    verified_payments row on the web; never touches existing payment rows."""
+    if not WEB_BASE or not WEB_KEY:
+        return {"ok": False, "error": "web_not_configured"}
+    try:
+        client = await _get_client()
+        resp = await client.post(
+            f"{WEB_BASE}/api/bot/manual-claim",
+            headers=await _web_headers(),
+            json={"telegram_user_id": int(telegram_user_id), "amount": amount},
+        )
+        data = resp.json()
+        if resp.status_code == 200 and data.get("ok"):
+            return data
+        logger.warning("manual claim mint failed: status=%s body=%s", resp.status_code, str(data)[:160])
+        return {"ok": False, "error": str(data.get("error") or "mint_failed")}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("manual claim mint error: %s", type(e).__name__)
+        return {"ok": False, "error": "mint_error"}
+
+
 async def fetch_app_settings() -> dict:
     """Public display settings from the web (price/features/seats). Cached 5m."""
     if not WEB_BASE or not WEB_KEY:
