@@ -35,7 +35,13 @@ eng.set_web_sync(web)
 
 # ── STRICT ENVIRONMENT VARIABLES (SET IN RENDER DASHBOARD) ──
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-OWNER_ID = int(os.environ.get("OWNER_ID", "6681497425"))
+_OWNER_ID_RAW = os.environ.get("OWNER_ID", "").strip()
+if not _OWNER_ID_RAW or not _OWNER_ID_RAW.lstrip("-").isdigit():
+    raise RuntimeError(
+        "OWNER_ID environment variable must be set to the admin Telegram numeric ID "
+        "(fail-fast: never fall back to a hardcoded admin — L2)."
+    )
+OWNER_ID = int(_OWNER_ID_RAW)
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "@Monsterlevi")
 BRAND_NAME = eng.BRAND_NAME
 BRAND_URL = eng.BRAND_URL
@@ -1942,8 +1948,9 @@ async def order_decision_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 async def pending_orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     chat = update.effective_chat
-    log_cid = get_log_channel_id()
-    if not ((user and user.id == OWNER_ID) or (chat and log_cid and chat.id == log_cid)):
+    # L1: STRICT owner-only — a log-channel poster must never be able to list
+    # every pending order (UTR, name, screenshot). No chat-id-equality bypass.
+    if not (user and user.id == OWNER_ID):
         return
     await safe_answer(update.callback_query, "⏳ Fetching pending orders...")
     target_chat_id = chat.id if chat else OWNER_ID

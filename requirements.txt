@@ -1,4 +1,4 @@
 python-telegram-bot[job-queue]>=22.7,<23.0
-pillow>=10.0.0
+pillow>=11.1.0  # >=11.1: fixes CVE-2024-28219 and later processing DoS/overflow classes
 pytesseract>=0.3.10
 httpx>=0.27,<0.29

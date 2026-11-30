@@ -396,6 +396,17 @@ CONFIG_EXPORT_SETTINGS = {
 
 CONFIG_TABLES = ("papers", "qr_codes", "proofs", "coupons", "cross_discounts", "force_channels")
 
+# L3: import_config must NEVER accept arbitrary column names from the mirrored
+# payload — only these known columns may be inserted.
+CONFIG_ALLOWED_COLUMNS = {
+    "papers": {"id", "name", "description", "price", "qr_file_id", "preview_file_id", "preview_type", "channel_id", "active"},
+    "qr_codes": {"id", "label", "file_id", "daily_limit", "today_count", "last_reset_date", "total_used", "active"},
+    "proofs": {"id", "media_type", "file_id", "caption", "created_at"},
+    "coupons": {"code", "discount_percent", "discount_flat", "paper_id", "target_user_id", "max_uses", "used_count", "expires_at", "active"},
+    "cross_discounts": {"id", "bought_paper_id", "target_paper_id", "discount_percent"},
+    "force_channels": {"id", "chat_id", "title", "invite_url"},
+}
+
 CONFIG_SCHEMA = 1
 
 
@@ -440,6 +451,8 @@ def import_config(payload: dict) -> bool:
         for table in CONFIG_TABLES:
             conn.execute(f"DELETE FROM {table}")
             for row in payload.get(table) or []:
+                allowed = CONFIG_ALLOWED_COLUMNS.get(table, set())
+                row = {k: v for k, v in row.items() if k in allowed}
                 cols = list(row.keys())
                 placeholders = ",".join("?" for _ in cols)
                 conn.execute(
