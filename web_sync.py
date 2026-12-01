@@ -357,6 +357,45 @@ async def create_manual_claim(telegram_user_id: int, amount: int | None = None) 
         return {"ok": False, "error": "mint_error"}
 
 
+async def fetch_support_tickets(since_id: int = 0) -> dict:
+    """Open support queries (from the website payment page) for the owner."""
+    if not WEB_BASE or not WEB_KEY:
+        return {"ok": False, "error": "web_not_configured", "tickets": []}
+    try:
+        client = await _get_client()
+        resp = await client.get(
+            f"{WEB_BASE}/api/bot/support-tickets?since={int(since_id)}",
+            headers={"Authorization": f"Bearer {WEB_KEY}"},
+            timeout=15.0,
+        )
+        data = resp.json()
+        if resp.status_code == 200 and data.get("ok"):
+            return data
+        logger.warning("fetch_support_tickets failed: status=%s body=%s", resp.status_code, str(data)[:160])
+        return {"ok": False, "error": "fetch_failed", "tickets": []}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("fetch_support_tickets error: %s", type(e).__name__)
+        return {"ok": False, "error": "fetch_error", "tickets": []}
+
+
+async def mark_support_ticket(ticket_id: int, status: str = "notified") -> bool:
+    """Mark a support ticket notified/resolved after forwarding it."""
+    if not WEB_BASE or not WEB_KEY:
+        return False
+    try:
+        client = await _get_client()
+        resp = await client.post(
+            f"{WEB_BASE}/api/bot/support-tickets",
+            headers=await _web_headers(),
+            json={"id": int(ticket_id), "status": status},
+        )
+        data = resp.json()
+        return resp.status_code == 200 and bool(data.get("ok"))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("mark_support_ticket error: %s", type(e).__name__)
+        return False
+
+
 async def fetch_app_settings() -> dict:
     """Public display settings from the web (price/features/seats). Cached 5m."""
     if not WEB_BASE or not WEB_KEY:

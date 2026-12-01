@@ -2933,6 +2933,79 @@ async def push_config_if_dirty(bot) -> bool:
         return False
 
 
+async def forward_support_tickets(bot) -> None:
+    """Poll the website's free support inbox; forward new queries to the owner
+    (and log channel) so a stuck payer gets help without any paid service."""
+    if not web.is_configured():
+        return
+    try:
+        res = await web.fetch_support_tickets()
+        if not res.get("ok"):
+            return
+        tickets = res.get("tickets") or []
+        for t in tickets:
+            tid = int(t.get("id") or 0)
+            if not tid:
+                continue
+            contact = clean(str(t.get("contact") or ""))
+            order_ref = clean(str(t.get("order_ref") or ""))
+            message = clean(str(t.get("message") or ""))[:2000]
+            page = clean(str(t.get("page_path") or "/pay"))
+            text = (
+                f"🆘 <b>Support Query #{tid}</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📄 <b>Page:</b> {page}\n"
+                f"🧾 <b>Order:</b> <code>{order_ref or '—'}</code>\n"
+                f"👤 <b>Contact:</b> {contact or '—'}\n\n"
+                f"💬 <b>Query:</b>\n{message}"
+            )
+            log_cid = get_log_channel_id() or OWNER_ID
+            try:
+                await bot.send_message(chat_id=log_cid, text=text, parse_mode=ParseMode.HTML)
+                await bot.send_message(chat_id=OWNER_ID, text=text, parse_mode=ParseMode.HTML)
+            except TelegramError as e:
+                logger.warning("support forward failed: %s", type(e).__name__)
+            await web.mark_support_ticket(tid, "notified")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("support forwarder error: %s", type(e).__name__)
+
+
+async def tickets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only: list open support queries count + latest few."""
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not web.is_configured():
+        await update.effective_message.reply_text("⚠️ Web sync configured nahi hai.")
+        return
+    res = await web.fetch_support_tickets()
+    tickets = res.get("tickets") or []
+    if not tickets:
+        await update.effective_message.reply_text("📭 Koi open support query nahi hai.")
+        return
+    lines = [f"🆘 <b>Open Support Queries:</b> {len(tickets)}"]
+    for t in tickets[:8]:
+        lines.append(
+            f"#{t.get('id')} · {clean(str(t.get('contact') or 'anon'))} · "
+            f"{clean(str(t.get('message') or ''))[:60]}"
+        )
+    lines.append("\n<i>Reply karna ho toh log channel/owner DM mein aaye hain; resolved mark: "
+                 "<code>/ticket_resolved &lt;id&gt;</code></i>")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def ticket_resolved_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    args = context.args
+    if not args or not args[0].isdigit():
+        await update.effective_message.reply_text("Usage: <code>/ticket_resolved &lt;id&gt;</code>", parse_mode=ParseMode.HTML)
+        return
+    ok = await web.mark_support_ticket(int(args[0]), "resolved")
+    await update.effective_message.reply_text(
+        "✅ Ticket #%s resolved mark kiya." % args[0] if ok else "⚠️ Mark nahi ho paya."
+    )
+
+
 async def sync_web_price_task(app) -> None:
     """Every 10 min (if configured + enabled), refresh web price cache so bot
     pricing follows the web's secret_group_price."""
@@ -2973,6 +3046,11 @@ async def post_init_hook(application: Application) -> None:
             first=20,
         )
         application.job_queue.run_repeating(
+            lambda ctx: forward_support_tickets(ctx.bot),
+            interval=60,
+            first=25,
+        )
+        application.job_queue.run_repeating(
             lambda ctx: send_log_channel_backup(ctx.bot, "Periodic Cloud Sync") if eng.dirty_flag else None,
             interval=600,
             first=600,
@@ -3004,6 +3082,8 @@ def main() -> None:
     app.add_handler(CommandHandler("restore", manual_restore_cmd))
     app.add_handler(CommandHandler("backfill_utrs", backfill_utrs_cmd))
     app.add_handler(CommandHandler("mint", mint_claim_cmd))
+    app.add_handler(CommandHandler("tickets", tickets_cmd))
+    app.add_handler(CommandHandler("ticket_resolved", ticket_resolved_cmd))
     app.add_handler(CommandHandler("cancel", start_cmd))
 
     app.add_handler(ChatJoinRequestHandler(handle_secret_join_request))
