@@ -48,8 +48,10 @@ BRAND_URL = eng.BRAND_URL
 
 # Web platform (money authority). The bot opens the site checkout as a Telegram
 # Mini App (web_app button) and the web deep-links back to the bot with
-# t.me/<bot>?start=vip_<token> for claiming. Vercel primary host.
-WEB_SITE_URL = os.environ.get("WEB_SITE_URL", "https://avirankora-study.vercel.app").rstrip("/").strip()
+# t.me/<bot>?start=vip_<token> for claiming. PRIMARY domain: avirankora.in
+# (USER-FACING links). The vercel.app host is only ever the API/relay base
+# (WEB_API_BASE_URL / BHARATPE_RELAY_URL) and stays server-to-server.
+WEB_SITE_URL = os.environ.get("WEB_SITE_URL", "https://avirankora.in").rstrip("/").strip()
 
 
 def pay_page_url() -> str:

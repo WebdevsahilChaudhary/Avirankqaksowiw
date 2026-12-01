@@ -75,7 +75,7 @@ user ──▶ bot.py (Telegram) ──▶ web_sync.py ──▶ Vercel /api/bha
 | `BHARATPE_RELAY_SECRET` | ✅ | share with web `BHARATPE_RELAY_SECRET` |
 | `WEB_API_BASE_URL` | ✅ | `https://avirankora-study.vercel.app` |
 | `WEB_API_KEY` | ✅ | share with web `WEB_API_KEY` |
-| `WEB_SITE_URL` | optional | mini-app / payment page base (default `https://avirankora-study.vercel.app`) |
+| `WEB_SITE_URL` | optional | mini-app / payment page base for USERS (default `https://avirankora.in`). Server-to-server API/relay hosts stay `avirankora-study.vercel.app` (`WEB_API_BASE_URL`, `BHARATPE_RELAY_URL`) |
 | `LOG_CHANNEL_ID` | optional | fallback log channel |
 | `FORCE_JOIN_HANDLE` | optional | force-join default |
 
